@@ -1,0 +1,20 @@
+namespace sacrebleu.random
+
+test "draws are NumPy's" {
+    let .Some(seed) = Seed.parse("12345") else { assert false; return }
+    let r = Rng.new(seed)
+    let got: Vec<u64> = []
+    for _ in 0..8 { got.push(r.below(1000)) }
+    let want: Vec<u64> = [699, 227, 788, 316, 204, 797, 642, 676]
+    assert got == want
+    let .Some(big) = Seed.parse("123456789012345678901234567890123456789012345678901234567890") else { assert false; return }
+    let b = Rng.new(big)
+    got = []
+    for _ in 0..8 { got.push(b.below(4_000_000_000)) }
+    let far: Vec<u64> = [284647057, 1716762640, 1927366440, 3823354077, 2492022898, 1905045399, 3048480722, 3832545178]
+    assert got == far
+    let c = Rng.new(seed)
+    let bits: u64 = 0
+    for i in 0..64 { if c.coin() { bits |= 1u64 << i } }
+    assert bits == 4193609425186963869
+}

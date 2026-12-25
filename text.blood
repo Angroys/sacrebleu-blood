@@ -1,0 +1,265 @@
+/// Text the way Python sees it: white space, lower case, numbers and quoted strings.
+namespace sacrebleu.text
+
+/// Where a piece of text lies in a buffer.
+@derive(Copy, Eq)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn Span.of(s: Span, d: [u8]) -> [u8] from { d } { d[s.from..s.to] }
+
+/// One code point and how many bytes it takes. The text is valid UTF-8.
+@derive(Copy)
+pub struct Point {
+    pub cp: u32
+    pub len: u64
+}
+
+@inline
+pub fn at(d: [u8], i: u64) -> Point {
+    let a = d[i].to_u32()
+    if a < 0x80 { return Point { cp: a, len: 1 } }
+    if a < 0xE0 { return Point { cp: ((a & 0x1F) << 6) | (d[i + 1].to_u32() & 0x3F), len: 2 } }
+    if a < 0xF0 {
+        return Point {
+            cp: ((a & 0x0F) << 12) | ((d[i + 1].to_u32() & 0x3F) << 6) | (d[i + 2].to_u32() & 0x3F)
+            len: 3
+        }
+    }
+    Point {
+        cp: ((a & 0x07) << 18) | ((d[i + 1].to_u32() & 0x3F) << 12) | ((d[i + 2].to_u32() & 0x3F) << 6)
+            | (d[i + 3].to_u32() & 0x3F)
+        len: 4
+    }
+}
+
+/// Whether `str.split()` and `str.strip()` treat this code point as white space.
+@inline
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    if c < 0x1680 { return c == 0x85 || c == 0xA0 }
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+        || c == 0x3000
+}
+
+/// The end of `d` without the white space at its end, as `str.rstrip()` cuts it.
+pub fn trimmed_end(d: [u8], from: u64, end: u64) -> u64 {
+    let to = end
+    while to > from {
+        let i = to - 1
+        while i > from && (d[i] & 0xC0) == 0x80 { i -= 1 }
+        if !is_space(at(d, i).cp) { break }
+        to = i
+    }
+    to
+}
+
+/// `str.strip()`
+pub fn strip(d: [u8]) -> [u8] from { d } {
+    let to = trimmed_end(d, 0, d.len())
+    let i: u64 = 0
+    while i < to {
+        let p = at(d, i)
+        if !is_space(p.cp) { break }
+        i += p.len
+    }
+    d[i..to]
+}
+
+/// Append where each word of `d` lies: `str.split()`.
+pub fn split_words(d: [u8], mut out: Vec<Span>) {
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        let c = d[i]
+        if c > 32 && c < 0x80 { i += 1; continue }
+        let p = at(d, i)
+        if is_space(p.cp) {
+            if i > start { out.push(Span { from: start, to: i }) }
+            start = i + p.len
+        }
+        i += p.len
+    }
+    if n > start { out.push(Span { from: start, to: n }) }
+}
+
+/// Whether `c` lies in a table of first and last code points.
+pub fn in_runs(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > table[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo < table.len() / 2 && c >= table[lo * 2]
+}
+
+/// The lower case of one code point. U+0130 and the final sigma are for the caller.
+fn lower_point(c: u32) -> u32 {
+    let table = sacrebleu.unicode.LOWER[0..]
+    let lo: u64 = 0
+    let hi = table.len() / 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > table[mid * 4 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    let i = lo * 4
+    if i >= table.len() || c < table[i] || (c - table[i]) % table[i + 2] != 0 { return c }
+    c.wrapping_add(table[i + 3])
+}
+
+/// Whether the capital sigma at `i` ends a word.
+fn final_sigma(d: [u8], i: u64) -> bool {
+    let j = i
+    let before = false
+    while j > 0 {
+        j -= 1
+        while (d[j] & 0xC0) == 0x80 { j -= 1 }
+        let c = at(d, j).cp
+        if in_runs(sacrebleu.unicode.IGNORABLE[0..], c) { continue }
+        before = in_runs(sacrebleu.unicode.CASED[0..], c)
+        break
+    }
+    if !before { return false }
+    j = i + 2
+    while j < d.len() {
+        let p = at(d, j)
+        if !in_runs(sacrebleu.unicode.IGNORABLE[0..], p.cp) { return !in_runs(sacrebleu.unicode.CASED[0..], p.cp) }
+        j += p.len
+    }
+    true
+}
+
+/// Append `str.lower()` of `d`.
+pub fn push_lower(mut out: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b < 0x80 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+            continue
+        }
+        let p = at(d, i)
+        if p.cp == 0x130 {
+            out.push_byte('i')
+            out.push_scalar(0x307)
+        } else if p.cp == 0x3A3 {
+            out.push_scalar(if final_sigma(d, i) { 0x3C2 } else { 0x3C3 })
+        } else {
+            out.push_scalar(lower_point(p.cp))
+        }
+        i += p.len
+    }
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_lower(mut out, s)
+    out.into_str_lossy()
+}
+
+/// How many code points `d` holds: `len()` of a string.
+pub fn count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in d { if (b & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Characters `repr()` writes as escapes, beside the ASCII ones.
+fn is_printable(c: u32) -> bool { !in_runs(sacrebleu.unicode.UNPRINTABLE[0..], c) }
+
+/// `repr()` of a string.
+pub fn quoted(s: str) -> str {
+    let q: u8 = if s.contains("'") && !s.contains("\"") { '"' } else { '\'' }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(q)
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let p = at(d, i)
+        let c = p.cp
+        if c == q.to_u32() || c == 92 {
+            out.push_byte('\\')
+            out.push_byte(d[i])
+        } else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c < 32 || c == 127 || (c >= 0x80 && c < 0x100 && !is_printable(c)) {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else if c >= 0x80 && !is_printable(c) {
+            if c < 0x10000 {
+                out.push_str("\\u")
+                out.push_hex(c.to_u64(), 4, .Lower)
+            } else {
+                out.push_str("\\U")
+                out.push_hex(c.to_u64(), 8, .Lower)
+            }
+        } else { out.push_bytes(d[i..i + p.len]) }
+        i += p.len
+    }
+    out.push_byte(q)
+    out.into_str_lossy()
+}
+
+/// `s` with spaces after it until it is `width` characters long.
+pub fn padded(s: str, width: u64) -> str {
+    let have = count(s)
+    if have >= width { s.clone() } else { "$s${" ".repeat(width - have)}" }
+}
+
+/// `s` with spaces before it until it is `width` characters long.
+pub fn right(s: str, width: u64) -> str {
+    let have = count(s)
+    if have >= width { s.clone() } else { "${" ".repeat(width - have)}$s" }
+}
+
+/// Append `s` as a JSON string, the way `json.dumps` writes it.
+pub fn push_json(mut out: std.bytes.Bytes, s: str, ascii: bool) {
+    out.push_byte('"')
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let p = at(d, i)
+        let c = p.cp
+        if c == 34 || c == 92 {
+            out.push_byte('\\')
+            out.push_byte(d[i])
+        } else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else if c < 32 || (ascii && c > 126) {
+            if c >= 0x10000 {
+                let v = c - 0x10000
+                out.push_str("\\u")
+                out.push_hex(0xD800 + (v >> 10).to_u64(), 4, .Lower)
+                out.push_str("\\u")
+                out.push_hex(0xDC00 + (v & 0x3FF).to_u64(), 4, .Lower)
+            } else {
+                out.push_str("\\u")
+                out.push_hex(c.to_u64(), 4, .Lower)
+            }
+        } else { out.push_bytes(d[i..i + p.len]) }
+        i += p.len
+    }
+    out.push_byte('"')
+}
+
+/// The parts with `between` between them.
+pub fn joined(parts: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(between) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Where `what` first stands in `s`.
+pub fn position(s: str, what: str) -> Option<u64> { (try s.find(what)).ok() }

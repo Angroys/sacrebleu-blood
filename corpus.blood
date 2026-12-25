@@ -1,0 +1,20 @@
+/// The segments of all systems and references: one buffer of text, and where each segment lies in it.
+namespace sacrebleu.corpus
+
+/// One system or one reference: its segments, in order.
+pub struct Stream {
+    pub lines: Vec<sacrebleu.text.Span> = []
+}
+
+pub struct Corpus {
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub systems: Vec<Stream> = []
+    pub refs: Vec<Stream> = []
+}
+
+pub fn Corpus.new() -> Corpus { Corpus {} }
+
+pub fn Corpus.line(c: Corpus, s: Stream, i: u64) -> [u8] from { c } {
+    let at = s.lines[i]
+    c.text.view_range(at.from, at.to)
+}

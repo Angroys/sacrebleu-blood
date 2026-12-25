@@ -1,0 +1,312 @@
+/// The tokenizers of sacreBLEU. The Chinese one follows Shujian Huang's script; see `LICENSE`.
+namespace sacrebleu.tokenize
+
+@derive(Copy, Eq)
+pub enum Kind { None, Zh, Mteval13a, Intl, Char, Ter }
+
+/// How to turn a segment into words.
+@derive(Copy)
+pub struct Options {
+    pub kind: Kind
+    pub lowercase: bool = false
+    /// These three are for `Ter`.
+    pub normalized: bool = false
+    pub no_punct: bool = false
+    pub asian: bool = false
+}
+
+/// The words of one segment.
+pub struct Words {
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub spans: Vec<sacrebleu.text.Span> = []
+    /// Kept between segments, to save allocations.
+    priv spare: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Words.new() -> Words { Words {} }
+
+pub fn Words.len(w: Words) -> u64 { w.spans.len() }
+
+/// Code points the Chinese tokenizer sets apart. The original compares `\u2000` + `0` and the like with
+/// single characters, so two of its ranges cover other characters than intended; that is kept here.
+const CHINESE: [u32; 28] = [
+    0x2001, 0x2A6D, 0x2E80, 0x2EFF, 0x2F00, 0x2FDF, 0x2FF0, 0x2FFF, 0x3000, 0x303F, 0x3100, 0x312F,
+    0x31A0, 0x31BF, 0x31C0, 0x31EF, 0x3200, 0x33FF, 0x3400, 0x4DB5, 0x4E00, 0x9FBB, 0xF900, 0xFA2D,
+    0xFA30, 0xFA6A, 0xFA70, 0xFAD9,
+]
+
+const CHINESE_WIDE: [u32; 6] = [0xFE10, 0xFE1F, 0xFE30, 0xFE4F, 0xFF00, 0xFFEF]
+
+/// Code points the TER tokenizer sets apart: letters, then punctuation.
+const ASIAN: [u32; 12] = [
+    0x2E80, 0x2EFF, 0x31C0, 0x31EF, 0x3200, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0xFE30, 0xFE4F,
+]
+
+const ASIAN_PUNCT: [u32; 22] = [
+    0x3001, 0x3002, 0x3008, 0x3011, 0x3014, 0x301F, 0x30FB, 0x30FB, 0xFF01, 0xFF02, 0xFF08, 0xFF09,
+    0xFF0C, 0xFF0C, 0xFF0E, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF1F, 0xFF61, 0xFF65,
+]
+
+/// Cut a segment into words.
+pub fn words(mut w: Words, line: [u8], o: Options) {
+    w.spans.clear()
+    w.text.clear()
+    let end = sacrebleu.text.trimmed_end(line, 0, line.len())
+    if end == 0 { return }
+    if o.lowercase { sacrebleu.text.push_lower(mut w.text, line[0..end]) }
+    else { w.text.push_bytes(line[0..end]) }
+    match o.kind {
+        .None => {}
+        .Mteval13a => mteval(mut w)
+        .Zh => chinese(mut w)
+        .Intl => international(mut w)
+        .Ter => tercom(mut w, o)
+        .Char => {
+            let i: u64 = 0
+            while i < w.text.len() {
+                let p = sacrebleu.text.at(w.text.view_of(), i)
+                if !sacrebleu.text.is_space(p.cp) { w.spans.push(sacrebleu.text.Span { from: i, to: i + p.len }) }
+                i += p.len
+            }
+            return
+        }
+    }
+    sacrebleu.text.split_words(w.text.view_of(), mut w.spans)
+}
+
+/// Make the spare buffer the text.
+@inline
+fn turn(mut w: Words) {
+    std.mem.swap(mut w.text, mut w.spare)
+    w.spare.clear()
+}
+
+fn has(w: Words, c: u8) -> bool { std.bytes.find_byte(w.text.view_of(), 0, w.text.len(), c) < w.text.len() }
+
+fn replace(mut w: Words, what: str, with: str) {
+    let first: u8 = what.byte(0)
+    if !has(w, first) { return }
+    let d = w.text.view_of()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == first && d[i..].starts_with(what) {
+            w.spare.push_str(with)
+            i += what.len()
+        } else {
+            w.spare.push_byte(d[i])
+            i += 1
+        }
+    }
+    turn(mut w)
+}
+
+fn unescape(mut w: Words) {
+    if !has(w, '&') { return }
+    replace(mut w, "&quot;", "\"")
+    replace(mut w, "&amp;", "&")
+    replace(mut w, "&lt;", "<")
+    replace(mut w, "&gt;", ">")
+}
+
+@inline
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `([\{-\~\[-\` -\&\(-\+\:-\@\/])` is set apart by spaces.
+fn split_marks(mut w: Words) {
+    let d = w.text.view_of()
+    for c in d {
+        if (c >= ' ' && c <= '&') || (c >= '(' && c <= '+') || c == '/' || (c >= ':' && c <= '@')
+            || (c >= '[' && c <= '`') || (c >= '{' && c <= '~') {
+            w.spare.push_byte(' ')
+            w.spare.push_byte(c)
+            w.spare.push_byte(' ')
+        } else { w.spare.push_byte(c) }
+    }
+    turn(mut w)
+}
+
+/// Periods and commas that do not stand between digits, and dashes after a digit.
+fn split_points(mut w: Words) {
+    if has(w, '.') || has(w, ',') {
+        // ([^0-9])([\.,]) -> \1 \2_
+        let d = w.text.view_of()
+        let i: u64 = 0
+        while i < d.len() {
+            let c = d[i]
+            w.spare.push_byte(c)
+            i += 1
+            if !is_digit(c) && i < d.len() && (d[i] == '.' || d[i] == ',') {
+                w.spare.push_byte(' ')
+                w.spare.push_byte(d[i])
+                w.spare.push_byte(' ')
+                i += 1
+            }
+        }
+        turn(mut w)
+        // ([\.,])([^0-9]) -> _\1 \2
+        d = w.text.view_of()
+        i = 0
+        while i < d.len() {
+            let c = d[i]
+            i += 1
+            if (c == '.' || c == ',') && i < d.len() && !is_digit(d[i]) {
+                w.spare.push_byte(' ')
+                w.spare.push_byte(c)
+                w.spare.push_byte(' ')
+                w.spare.push_byte(d[i])
+                i += 1
+            } else { w.spare.push_byte(c) }
+        }
+        turn(mut w)
+    }
+    if has(w, '-') {
+        // ([0-9])(-) -> \1 \2_
+        let d = w.text.view_of()
+        for i in 0..d.len() {
+            if d[i] == '-' && i > 0 && is_digit(d[i - 1]) { w.spare.push_str(" - ") }
+            else { w.spare.push_byte(d[i]) }
+        }
+        turn(mut w)
+    }
+}
+
+/// Put a space at both ends.
+fn pad(mut w: Words) {
+    w.spare.push_byte(' ')
+    w.spare.push_bytes(w.text.view_of())
+    w.spare.push_byte(' ')
+    turn(mut w)
+}
+
+fn mteval(mut w: Words) {
+    replace(mut w, "<skipped>", "")
+    unescape(mut w)
+    pad(mut w)
+    split_marks(mut w)
+    split_points(mut w)
+}
+
+fn chinese(mut w: Words) {
+    let d = sacrebleu.text.strip(w.text.view_of())
+    let i: u64 = 0
+    while i < d.len() {
+        let p = sacrebleu.text.at(d, i)
+        let apart = p.cp >= 0x2001 && (sacrebleu.text.in_runs(CHINESE[0..], p.cp)
+            || sacrebleu.text.in_runs(CHINESE_WIDE[0..], p.cp))
+        if apart { w.spare.push_byte(' ') }
+        w.spare.push_bytes(d[i..i + p.len])
+        if apart { w.spare.push_byte(' ') }
+        i += p.len
+    }
+    turn(mut w)
+    split_marks(mut w)
+    split_points(mut w)
+}
+
+const NUMBER: u8 = 1
+
+const PUNCT: u8 = 2
+
+const SYMBOL: u8 = 3
+
+/// The class of a code point, as far as `intl` cares.
+fn class_of(c: u32) -> u8 {
+    if c < 0x80 {
+        let b = c.to_u8()
+        if (b | 32) >= 'a' && (b | 32) <= 'z' || b <= 32 || b == 127 { return 0 }
+        if is_digit(b) { return NUMBER }
+        if b == '$' || b == '+' || b == '<' || b == '=' || b == '>' || b == '^' || b == '`' || b == '|' || b == '~' {
+            return SYMBOL
+        }
+        return PUNCT
+    }
+    if sacrebleu.text.in_runs(sacrebleu.unicode.PUNCT[0..], c) { return PUNCT }
+    if sacrebleu.text.in_runs(sacrebleu.unicode.NUMBER[0..], c) { return NUMBER }
+    if sacrebleu.text.in_runs(sacrebleu.unicode.SYMBOL[0..], c) { SYMBOL } else { 0 }
+}
+
+fn international(mut w: Words) {
+    // (\P{N})(\p{P}) -> \1 \2_
+    let d = w.text.view_of()
+    let i: u64 = 0
+    while i < d.len() {
+        let p = sacrebleu.text.at(d, i)
+        w.spare.push_bytes(d[i..i + p.len])
+        i += p.len
+        if i < d.len() && class_of(p.cp) != NUMBER {
+            let q = sacrebleu.text.at(d, i)
+            if class_of(q.cp) == PUNCT {
+                w.spare.push_byte(' ')
+                w.spare.push_bytes(d[i..i + q.len])
+                w.spare.push_byte(' ')
+                i += q.len
+            }
+        }
+    }
+    turn(mut w)
+    // (\p{P})(\P{N}) -> _\1 \2, and (\p{S}) -> _\1_
+    d = w.text.view_of()
+    i = 0
+    while i < d.len() {
+        let p = sacrebleu.text.at(d, i)
+        let c = class_of(p.cp)
+        let here = d[i..i + p.len]
+        i += p.len
+        if c == PUNCT && i < d.len() {
+            let q = sacrebleu.text.at(d, i)
+            let next = class_of(q.cp)
+            if next != NUMBER {
+                w.spare.push_byte(' ')
+                w.spare.push_bytes(here)
+                w.spare.push_byte(' ')
+                push_symbol(mut w.spare, d[i..i + q.len], next == SYMBOL)
+                i += q.len
+                continue
+            }
+        }
+        push_symbol(mut w.spare, here, c == SYMBOL)
+    }
+    turn(mut w)
+}
+
+@inline
+fn push_symbol(mut out: std.bytes.Bytes, c: [u8], apart: bool) {
+    if apart { out.push_byte(' ') }
+    out.push_bytes(c)
+    if apart { out.push_byte(' ') }
+}
+
+/// Tercom's normalisation, as far as its options ask for it.
+fn tercom(mut w: Words, o: Options) {
+    if o.normalized {
+        unescape(mut w)
+        pad(mut w)
+        split_marks(mut w)
+        replace(mut w, "'s ", " 's ")
+        split_points(mut w)
+    }
+    if !(o.normalized && o.asian) && !o.no_punct { return }
+    let d = w.text.view_of()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c < 0x80 {
+            i += 1
+            if o.no_punct && (c == '.' || c == ',' || c == '?' || c == ':' || c == ';' || c == '!' || c == '"'
+                || c == '(' || c == ')') { continue }
+            w.spare.push_byte(c)
+            continue
+        }
+        let p = sacrebleu.text.at(d, i)
+        let here = d[i..i + p.len]
+        i += p.len
+        let punct = o.asian && sacrebleu.text.in_runs(ASIAN_PUNCT[0..], p.cp)
+        if punct && o.no_punct {
+            // Normalising has put spaces around it before it goes.
+            if o.normalized { w.spare.push_byte(' ') }
+            continue
+        }
+        push_symbol(mut w.spare, here, punct || (o.normalized && o.asian && sacrebleu.text.in_runs(ASIAN[0..], p.cp)))
+    }
+    turn(mut w)
+}

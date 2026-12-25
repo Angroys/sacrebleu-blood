@@ -1,0 +1,219 @@
+/// Counting n-grams of one segment and matching them against its references.
+namespace sacrebleu.grams
+
+/// The answer for something that was never added.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A hash table from a key to a small number, emptied in no time between segments.
+pub struct Table {
+    priv keys: Vec<u64> = []
+    priv ids: Vec<u32> = []
+    /// Which slots belong to the current segment.
+    priv marks: Vec<u32> = []
+    priv mark: u32 = 0
+    priv used: u64 = 0
+}
+
+/// Empty the table and make room for `n` keys.
+pub fn Table.reset(mut t: Table, n: u64) {
+    let want: u64 = 64
+    while want < n * 2 { want *= 2 }
+    if want > t.keys.len() || t.mark == NONE {
+        t.keys = Vec.filled(want, 0)
+        t.ids = Vec.filled(want, 0)
+        t.marks = Vec.filled(want, 0)
+        t.mark = 0
+    }
+    t.mark += 1
+    t.used = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn slot_of(key: u64, size: u64) -> u64 {
+    let h = key * 0x9E37_79B9_7F4A_7C15
+    (h ^ (h >> 32)) & (size - 1)
+}
+
+/// The number of `key`, or `NONE`.
+@inline
+pub fn Table.find(t: Table, key: u64) -> u32 {
+    let size = t.keys.len()
+    let i = slot_of(key, size)
+    while t.marks[i] == t.mark {
+        if t.keys[i] == key { return t.ids[i] }
+        i = (i + 1) & (size - 1)
+    }
+    NONE
+}
+
+/// The number of `key`, which becomes `fresh` when it is new.
+@inline
+pub fn Table.add(mut t: Table, key: u64, fresh: u32) -> u32 {
+    let size = t.keys.len()
+    let i = slot_of(key, size)
+    while t.marks[i] == t.mark {
+        if t.keys[i] == key { return t.ids[i] }
+        i = (i + 1) & (size - 1)
+    }
+    t.marks.items.set(i, t.mark)
+    t.keys.items.set(i, key)
+    t.ids.items.set(i, fresh)
+    t.used += 1
+    fresh
+}
+
+/// Numbers for the words of a system's segment.
+pub struct Lexicon {
+    priv table: Table = Table {}
+    /// Where the word of each number lies in the segment, and the next word with the same hash.
+    priv spans: Vec<sacrebleu.text.Span> = []
+    priv next: Vec<u32> = []
+}
+
+pub fn Lexicon.new() -> Lexicon { Lexicon {} }
+
+@overflow(wrap)
+priv fn hash(d: [u8]) -> u64 {
+    let h: u64 = d.len()
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        h = (h ^ std.bytes.load_u64_le(d, i)) * 0x9FB2_1C65_1E98_DF25
+        h = h ^ (h >> 29)
+        i += 8
+    }
+    while i < d.len() {
+        h = (h ^ d[i].to_u64()) * 0x100_0000_01B3
+        i += 1
+    }
+    h ^ (h >> 31)
+}
+
+/// Number the words of the system's segment; equal words get equal numbers.
+pub fn Lexicon.learn(mut x: Lexicon, w: sacrebleu.tokenize.Words, mut ids: Vec<u32>) {
+    x.table.reset(w.len())
+    x.spans.clear()
+    x.next.clear()
+    ids.clear()
+    let d = w.text.view_of()
+    for s in w.spans {
+        let fresh = x.spans.len().to_u32()
+        let word = d[s.from..s.to]
+        let id = x.table.add(hash(word), fresh)
+        if id != fresh {
+            // The same hash: almost always the same word.
+            loop {
+                let o = x.spans[id.to_u64()]
+                if d[o.from..o.to] == word { break }
+                let n = x.next[id.to_u64()]
+                if n == NONE {
+                    x.next.items.set(id.to_u64(), fresh)
+                    id = fresh
+                    break
+                }
+                id = n
+            }
+        }
+        if id == fresh {
+            x.spans.push(s)
+            x.next.push(NONE)
+        }
+        ids.push(id)
+    }
+}
+
+/// Number the words of a reference; words the system's segment lacks are `NONE`.
+pub fn Lexicon.look_up(x: Lexicon, known: sacrebleu.tokenize.Words, w: sacrebleu.tokenize.Words, mut ids: Vec<u32>) {
+    ids.clear()
+    let d = w.text.view_of()
+    let k = known.text.view_of()
+    for s in w.spans {
+        let word = d[s.from..s.to]
+        let id = x.table.find(hash(word))
+        while id != NONE {
+            let o = x.spans[id.to_u64()]
+            if k[o.from..o.to] == word { break }
+            id = x.next[id.to_u64()]
+        }
+        ids.push(id)
+    }
+}
+
+/// The n-grams of a system's segment and how often each occurs. An n-gram is known by the n-gram before
+/// its last item and that item; the two roots keep n-grams of characters and of words apart.
+pub struct Grams {
+    priv table: Table = Table {}
+    /// For each n-gram: its count in the system, in the reference at hand, and the most in any reference.
+    priv counts: Vec<u32> = []
+    priv seen: Vec<u32> = []
+    priv best: Vec<u32> = []
+}
+
+pub fn Grams.new() -> Grams { Grams {} }
+
+const ROOTS: u32 = 2
+
+pub const CHARS: u32 = 0
+
+pub const WORDS: u32 = 1
+
+/// Forget everything and make room for `n` n-grams.
+pub fn Grams.reset(mut g: Grams, n: u64) {
+    g.table.reset(n)
+    g.counts.clear()
+    g.seen.clear()
+    g.best.clear()
+    for _ in 0..ROOTS {
+        g.counts.push(0)
+        g.seen.push(0)
+        g.best.push(0)
+    }
+}
+
+/// Count every n-gram of `ids` up to `order` items.
+pub fn Grams.count(mut g: Grams, ids: Vec<u32>, root: u32, order: u64) {
+    let n = ids.len()
+    for i in 0..n {
+        let id = root
+        let end = std.num.min(n, i + order)
+        for k in i..end {
+            let fresh = g.counts.len().to_u32()
+            id = g.table.add((id.to_u64() << 32) | ids[k].to_u64(), fresh)
+            if id == fresh {
+                g.counts.push(1)
+                g.seen.push(0)
+                g.best.push(0)
+            } else {
+                g.counts.items.set(id.to_u64(), g.counts[id.to_u64()] + 1)
+            }
+        }
+    }
+}
+
+/// Start on another reference.
+pub fn Grams.next_reference(mut g: Grams) {
+    for i in 0..g.seen.len() { g.seen.items.set(i, 0) }
+}
+
+/// Count the n-grams of a reference that the system has. `matches[n]` grows by those of `n + 1` items that
+/// no earlier reference had as often; with `apart`, earlier references do not matter.
+pub fn Grams.match_reference(mut g: Grams, ids: Vec<u32>, root: u32, order: u64, mut matches: [i64], apart: bool) {
+    let n = ids.len()
+    for i in 0..n {
+        let id = root
+        let end = std.num.min(n, i + order)
+        for k in i..end {
+            if ids[k] == NONE { break }
+            id = g.table.find((id.to_u64() << 32) | ids[k].to_u64())
+            if id == NONE { break }
+            let at = id.to_u64()
+            let c = g.seen[at] + 1
+            g.seen.items.set(at, c)
+            if !apart {
+                if c <= g.best[at] { continue }
+                g.best.items.set(at, c)
+            }
+            if c <= g.counts[at] { matches[k - i] += 1 }
+        }
+    }
+}

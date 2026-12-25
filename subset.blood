@@ -1,0 +1,197 @@
+/// Choosing segments by the original language, country and domain of their documents.
+namespace sacrebleu.subset
+
+/// What to keep.
+pub struct Wanted {
+    pub origlang: Option<str>
+    /// A regular expression for the country and the domain.
+    pub subset: Option<str>
+}
+
+pub fn Wanted.all(w: Wanted) -> bool { w.origlang.is_none() && w.subset.is_none() }
+
+/// Test sets joined with commas, and a pair they all have.
+pub struct Source {
+    pub sets: Option<str>
+    pub pair: Option<str>
+}
+
+/// The annotations of the documents of a test set: `document=COUNTRY-domain`, separated by spaces.
+priv fn annotations(set: str) -> Option<str> {
+    match set {
+        "wmt18" => .Some(sacrebleu.data.WMT18)
+        "wmt19" => .Some(sacrebleu.data.WMT19)
+        _ => .None
+    }
+}
+
+/// The value of an attribute in a `<doc>` line, or the whole line when it has none, as `re.sub` leaves it.
+pub fn doc_value(line: str, name: str) -> str {
+    let mark = " $name=\""
+    let found: Option<str> = .None
+    let from: u64 = 0
+    while from < line.len() {
+        let rest = line[from..].clone()
+        let .Some(at) = sacrebleu.text.position(rest, mark) else { break }
+        let start = at + mark.len()
+        let tail = rest[start..].clone()
+        if sacrebleu.text.position(tail, "\"") is .Some(n) { if n > 0 { found = .Some(tail[0..n].clone()) } }
+        from += at + 1
+    }
+    found ?? "$line\n"
+}
+
+/// `re.search`
+priv struct Pattern { matcher: Option<regex.Matcher> }
+
+priv fn Pattern.of(subset: Option<str>) -> Pattern fails { sacrebleu.input.Quit } {
+    let .Some(s) = subset else { return Pattern { matcher: .None } }
+    try { Pattern { matcher: .Some(regex.Matcher.compile(s, regex.CompileOptions { budget: .Runtime })?) } } catch {
+        _ => fail sacrebleu.input.crash("re.PatternError: cannot read the pattern ${sacrebleu.text.quoted(s)}")
+    }
+}
+
+priv fn Pattern.finds(p: Pattern, s: str) -> bool {
+    match p.matcher {
+        .Some(m) => m.is_match_bytes_at(s, 0)
+        .None => true
+    }
+}
+
+priv fn right_language(w: Wanted, origin: str) -> bool {
+    match w.origlang {
+        .None => true
+        .Some(o) => if o.starts_with("non-") { origin != o[4..] } else { origin == o }
+    }
+}
+
+/// Which segments to keep; `None` for all.
+pub fn choose(home: sacrebleu.dataset.Store, from: Source, w: Wanted) -> Option<Vec<bool>>
+    needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    if w.all() { return .None }
+    let problem = "ValueError: Filtering for --origlang or --subset needs a test (-t) and a language pair (-l)."
+    let .Some(names) = from.sets else { fail sacrebleu.input.crash(problem) }
+    let .Some(pair) = from.pair else { fail sacrebleu.input.crash(problem) }
+    let subset: Option<str> = match w.subset {
+        .Some(s) => .Some(if s.starts_with("country:") { s[8..].clone() } else { s.clone() })
+        .None => .None
+    }
+    let pattern = Pattern.of(subset)?
+    let keep: Vec<bool> = []
+    for name in names.split(",") {
+        let .Some(set) = sacrebleu.dataset.find(name) else { fail sacrebleu.dataset.key_error(name) }
+        let .Some(p) = set.pair(pair) else { fail sacrebleu.dataset.key_error(pair) }
+        let raw = set.raw_source(home, p)?
+        if set.class is .Xml {
+            let fields = sacrebleu.wmt.read(raw)?
+            let domains = one_field(fields, "domain")
+            let origins = one_field(fields, "origlang") ?? []
+            for i in 0..origins.len() {
+                let good = right_language(w, origins[i])
+                if subset.is_some() { good = good && match domains { .Some(d) => pattern.finds(d[i]), .None => false } }
+                keep.push(good)
+            }
+        } else if raw.ends_with(".sgm") {
+            let tags: Map<str, str> = Map.new()
+            if subset.is_some() {
+                let .Some(all) = annotations(name) else {
+                    fail sacrebleu.input.crash("Exception: No subset annotation available for test set $name")
+                }
+                for word in all.split(" ") {
+                    let half = word.split("=")
+                    if half.len() > 1 { tags.insert(half[0].clone(), half[1].clone()) }
+                }
+            }
+            let text = std.bytes.Bytes.new()
+            let _ = sacrebleu.input.read_file(raw, sacrebleu.input.Codec.utf8(), mut text)?
+            let good = false
+            for l in marked_lines(text.view_of()) {
+                if l.starts_with("<seg ") {
+                    keep.push(good)
+                    continue
+                }
+                good = right_language(w, doc_value(l, "origlang"))
+                if good && subset.is_some() { good = pattern.finds(tags.get_cloned(doc_value(l, "docid")) ?? "") }
+            }
+        } else {
+            fail sacrebleu.input.crash("Exception: --origlang and --subset supports only WMT *.xml and *.sgm files, not ${sacrebleu.text.quoted(raw)}")
+        }
+    }
+    .Some(keep)
+}
+
+/// The lines that start a document, whole, and those with segments, cut short.
+priv fn marked_lines(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        if sacrebleu.dataset.starts(d, i, b"<seg ") { out.push("<seg ") }
+        else if sacrebleu.dataset.starts(d, i, b"<doc ") { out.push(std.text.from_utf8_lossy(d[i..end])) }
+        i = end + 1
+    }
+    out
+}
+
+priv fn one_field(fields: Vec<sacrebleu.wmt.Field>, name: str) -> Option<Vec<str>> {
+    for f in fields {
+        if f.name == name { return .Some(f.lines.map({ l => std.text.from_utf8_lossy(l.of(f.text.view_of())) })) }
+    }
+    .None
+}
+
+/// The lines of a stream that are kept.
+pub fn apply(s: sacrebleu.corpus.Stream, keep: Option<Vec<bool>>) -> sacrebleu.corpus.Stream {
+    let out = sacrebleu.corpus.Stream {}
+    match keep {
+        .None => { out.lines = s.lines.clone() }
+        .Some(k) => { for i in 0..std.num.min(s.lines.len(), k.len()) { if k[i] { out.lines.push(s.lines[i]) } } }
+    }
+    out
+}
+
+priv fn add(mut all: Vec<str>, move s: str) { if !all.contains(s) { all.push(s) } }
+
+/// The original languages in the test sets.
+pub fn languages(home: sacrebleu.dataset.Store, from: Source) -> Vec<str>
+    needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let out: Vec<str> = []
+    let .Some(names) = from.sets else { return out }
+    for name in names.split(",") {
+        let .Some(set) = sacrebleu.dataset.find(name) else { fail sacrebleu.dataset.key_error(name) }
+        let .Some(p) = set.pair(from.pair ?? "") else { fail sacrebleu.dataset.key_error(from.pair ?? "None") }
+        let raw = set.raw_source(home, p)?
+        if set.class is .Xml { for o in one_field(sacrebleu.wmt.read(raw)?, "origlang") ?? [] { add(mut out, o.clone()) } }
+        else if raw.ends_with(".sgm") {
+            let text = std.bytes.Bytes.new()
+            let _ = sacrebleu.input.read_file(raw, sacrebleu.input.Codec.utf8(), mut text)?
+            for l in marked_lines(text.view_of()) { if l.starts_with("<doc ") { add(mut out, doc_value(l, "origlang")) } }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The countries and domains in the test sets.
+pub fn domains(home: sacrebleu.dataset.Store, from: Source) -> Vec<str>
+    needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let out: Vec<str> = []
+    let .Some(names) = from.sets else { return out }
+    for name in names.split(",") {
+        let .Some(set) = sacrebleu.dataset.find(name) else { fail sacrebleu.dataset.key_error(name) }
+        if set.class is .Xml {
+            let .Some(p) = set.pair(from.pair ?? "") else { fail sacrebleu.dataset.key_error(from.pair ?? "None") }
+            for d in one_field(sacrebleu.wmt.read(set.raw_source(home, p)?)?, "domain") ?? [] { add(mut out, d.clone()) }
+        } else if annotations(name) is .Some(all) {
+            for word in all.split(" ") {
+                let half = word.split("=")
+                if half.len() < 2 { continue }
+                let tag = half[1].split("-")
+                add(mut out, "country:${tag[0]}")
+                add(mut out, tag[1].clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}

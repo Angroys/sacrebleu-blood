@@ -1,0 +1,107 @@
+/// The program: reads the command line and the texts, scores them and prints the result.
+namespace sacrebleu
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sacrebleu.number.Libm, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let g = sacrebleu.args.parse(std.os.args()) catch {
+            sacrebleu.args.Stop { code, text } => {
+                if code == 0 { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.write_err_bytes(text) ?? () }
+                return code
+            }
+        }
+        let plain = g.has("no_color") || (std.sys.Env.var("NO_COLOR") ?? "") != ""
+        let out = sacrebleu.output.Out.new(!plain)
+        let code: u8 = 0
+        try { run(g, mut out)? } catch {
+            sacrebleu.input.Quit { code: c, text } => {
+                out.finish()
+                std.sys.Stdio.write_err_bytes(text) ?? ()
+                return c
+            }
+        }
+        out.finish()
+        code
+    }
+}
+
+/// End the program after the errors that were printed.
+priv fn stop(code: u8) -> sacrebleu.input.Quit { sacrebleu.input.Quit { code, text: "" } }
+
+priv fn run(g: sacrebleu.args.Given, mut out: sacrebleu.output.Out)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks, sacrebleu.number.Libm }
+    fails { sacrebleu.input.Quit } {
+    let quiet = g.has("quiet")
+    let home = sacrebleu.dataset.Store.open(quiet)
+    let from = sacrebleu.subset.Source { sets: g.text("test_set"), pair: g.text("langpair") }
+    if g.text("download") is .Some(name) {
+        if name != "" {
+            let .Some(set) = sacrebleu.dataset.find(name) else { fail sacrebleu.input.crash("Exception: No such test set $name") }
+            let _ = set.files(home, from.pair)?
+            return
+        }
+    }
+    if g.has("list") { return sacrebleu.catalog.list(home, from, mut out)? }
+    if g.has("sentence_level") && g.list("metrics").len() > 1 {
+        sacrebleu.log.warning(quiet, "Only one metric can be used in sentence-level mode.")
+        fail stop(1)
+    }
+    if g.has("citation") { return sacrebleu.catalog.cite(from, quiet)? }
+    check_sources(g, from, quiet)?
+    let wanted = sacrebleu.subset.Wanted { origlang: g.text("origlang"), subset: g.text("subset") }
+    if g.has("echo") {
+        if from.pair.is_none() || from.sets.is_none() {
+            sacrebleu.log.warning(quiet, "--echo requires a test set (--t) and a language pair (-l)")
+            fail stop(1)
+        }
+        for name in (from.sets ?? "").split(",") {
+            sacrebleu.catalog.echo(home, name, from.pair ?? "", g.list("echo"), wanted, mut out)?
+        }
+        return
+    }
+    sacrebleu.evaluate.evaluate(g, home, from, wanted, mut out)?
+}
+
+/// Refuse command lines that do not say clearly what to compare with.
+priv fn check_sources(g: sacrebleu.args.Given, from: sacrebleu.subset.Source, quiet: bool)
+    needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let refs = g.list("refs")
+    if g.int("num_refs", 1) != 1 && (from.sets.is_some() || refs.len() > 1) {
+        sacrebleu.log.warning(quiet, "The --num-refs argument allows you to provide any number of tab-delimited references in a single file.")
+        sacrebleu.log.warning(quiet, "You can only use it with externally provided references, however (i.e., not with `-t`),")
+        sacrebleu.log.warning(quiet, "and you cannot then provide multiple reference files.")
+        fail stop(1)
+    }
+    let .Some(names) = from.sets else {
+        if refs.len() > 0 { return }
+        let all = sacrebleu.dataset.all().map({ s => sacrebleu.text.quoted(s.name) })
+        all.sort()
+        all.reverse()
+        sacrebleu.log.warning(quiet, "If manual references given, make sure to provide them before the -i/--input argument to avoid confusion.")
+        sacrebleu.log.warning(quiet, "Otherwise, I need a predefined test set (-t) from the following list:")
+        sacrebleu.log.warning(quiet, "[${sacrebleu.text.joined(all, ", ")}]")
+        fail stop(1)
+    }
+    for name in names.split(",") {
+        if sacrebleu.dataset.find(name).is_none() {
+            sacrebleu.log.warning(quiet, "Unknown test set ${sacrebleu.text.quoted(name)}")
+            sacrebleu.log.warning(quiet, "Please run with --list to see the available test sets.")
+            fail stop(1)
+        }
+    }
+    if refs.len() > 0 {
+        sacrebleu.log.warning(quiet, "I need exactly one of (a) a predefined test set (-t) or (b) a list of references")
+        fail stop(1)
+    }
+    let .Some(pair) = from.pair else {
+        sacrebleu.log.warning(quiet, "I need a language pair (-l). Use --list to see available language pairs for this test set.")
+        fail stop(1)
+    }
+    for name in names.split(",") {
+        let .Some(set) = sacrebleu.dataset.find(name) else { continue }
+        if set.pair(pair).is_some() { continue }
+        sacrebleu.log.warning(quiet, "No such language pair ${sacrebleu.text.quoted(pair)}")
+        sacrebleu.log.warning(quiet, "Available language pairs for ${sacrebleu.text.quoted(name)} are:")
+        for p in set.pairs { sacrebleu.log.warning(quiet, " > ${p.name}") }
+        fail stop(1)
+    }
+}

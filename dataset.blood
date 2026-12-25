@@ -1,0 +1,499 @@
+/// The known test sets: fetching them, unpacking them into plain text and finding their files.
+namespace sacrebleu.dataset
+
+@derive(Copy, Eq)
+pub enum Class { FakeSgml, Addition, Plain, Tsv, Xml }
+
+/// A language pair of a test set.
+pub struct Pair {
+    pub name: str
+    /// The files with the source and the references.
+    pub paths: Vec<str> = []
+    /// The translators whose references count, where the pair says so itself.
+    pub refs: Option<Vec<str>> = .None
+}
+
+pub struct Set {
+    pub name: str
+    pub class: Class = .Plain
+    /// The name of the class in the original, which one of its error messages shows.
+    pub class_name: str = ""
+    pub urls: Vec<str> = []
+    pub md5: Vec<str> = []
+    pub description: str = ""
+    pub citation: str = ""
+    pub refs: Vec<str> = []
+    pub pairs: Vec<Pair> = []
+}
+
+/// Where test sets are kept, and whether to stay quiet.
+pub struct Store {
+    pub dir: str
+    pub quiet: bool
+}
+
+pub fn Store.open(quiet: bool) -> Store needs { std.sys.Env } {
+    let dir = match std.sys.Env.var("SACREBLEU") {
+        .Some(d) => d
+        .None => joined(std.sys.Env.var("HOME") ?? "~", ".sacrebleu")
+    }
+    Store { dir, quiet }
+}
+
+/// `os.path.join`
+pub fn joined(dir: str, name: str) -> str {
+    if name.starts_with("/") || dir == "" { name.clone() } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn unescaped(s: str) -> str { s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\") }
+
+/// All test sets, in the order of the original.
+pub fn all() -> Vec<Set> {
+    let out: Vec<Set> = []
+    for line in sacrebleu.data.SETS.split("\n") {
+        if line == "" { continue }
+        if line.starts_with("@") {
+            out.push(Set { name: line[1..].clone() })
+            continue
+        }
+        let last = out.len() - 1
+        let v = line[2..].clone()
+        match line.byte(0) {
+            'k' => {
+                let class: Class = match v {
+                    "WMTXMLDataset" => .Xml
+                    "FakeSGMLDataset" | "IWSLTXMLDataset" => .FakeSgml
+                    "WMTAdditionDataset" => .Addition
+                    "TSVDataset" => .Tsv
+                    _ => .Plain
+                }
+                out[last].class = class
+                out[last].class_name = v
+            }
+            'u' => out[last].urls.push(v)
+            'm' => out[last].md5.push(v)
+            'd' => out[last].description = unescaped(v)
+            'c' => out[last].citation = unescaped(v)
+            'r' => out[last].refs.push(v)
+            'l' => {
+                let parts = v.split("\t")
+                let paths: Vec<str> = []
+                for i in 1..parts.len() { paths.push(parts[i].clone()) }
+                out[last].pairs.push(Pair { name: parts[0].clone(), paths })
+            }
+            _ => {
+                let k = out[last].pairs.len() - 1
+                let refs = out[last].pairs[k].refs.clone() ?? []
+                refs.push(v)
+                out[last].pairs[k].refs = .Some(refs)
+            }
+        }
+    }
+    out
+}
+
+/// The test set called `name`.
+pub fn find(name: str) -> Option<Set> {
+    for s in all() { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// What Python says when a dictionary has no such key.
+pub fn key_error(key: str) -> sacrebleu.input.Quit { sacrebleu.input.crash("KeyError: ${sacrebleu.text.quoted(key)}") }
+
+pub fn Set.pair(s: Set, name: str) -> Option<Pair> {
+    for p in s.pairs { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// The pairs to work on: the one asked for, or all.
+priv fn Set.chosen(s: Set, pair: Option<str>) -> Vec<Pair> fails { sacrebleu.input.Quit } {
+    let .Some(name) = pair else { return s.pairs.clone() }
+    match s.pair(name) {
+        .Some(p) => [p]
+        .None => fail sacrebleu.input.crash("Exception: No such language pair ${s.name}/$name")
+    }
+}
+
+priv fn Set.raw_dir(s: Set, home: Store) -> str { joined(joined(home.dir, s.name), "raw") }
+
+/// The raw file with the source of a pair, whose first item is a file in the original.
+pub fn Set.raw_source(s: Set, home: Store, p: Pair) -> str fails { sacrebleu.input.Quit } {
+    if p.refs.is_some() { fail sacrebleu.input.crash("KeyError: 0") }
+    joined(s.raw_dir(home), p.paths[0])
+}
+
+/// Where the plain text of a field is kept.
+priv fn Set.text_path(s: Set, home: Store, pair: str, field: str) -> str {
+    joined(joined(home.dir, s.name), "${s.name.replace("/", "_")}.$pair.${field.replace(":", "-")}")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { _ => 0 }
+}
+
+/// Make a folder and those above it.
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    if path == "" || exists(path) { return }
+    if (try path.rfind("/")).ok() is .Some(i) { if i > 0 { make_dirs(path[0..i].clone())? } }
+    try { std.sys.Fs.create_dir(path)? } catch {
+        std.sys.IoError { kind, .. } => { if !(kind is .Exists) { fail sacrebleu.input.io_error(kind, path) } }
+    }
+}
+
+/// The part of a path after the last slash.
+priv fn base_name(path: str) -> str {
+    match (try path.rfind("/")).ok() {
+        .Some(i) => path[i + 1..].clone()
+        .None => path.clone()
+    }
+}
+
+/// Fetch and unpack what is missing.
+priv fn Set.fetch(s: Set, home: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    let raw = s.raw_dir(home)
+    make_dirs(raw)?
+    for i in 0..s.urls.len() {
+        let to = joined(raw, "${s.name.replace("/", "_")}.${base_name(s.urls[i])}")
+        // Another run may be fetching the same file.
+        let guard = "$to.lock"
+        try {
+            let fd = std.sys.Fs.open(guard, .Append)?
+            try {
+                std.sys.Fs.lock(fd, .Exclusive)?
+                if size_of(to) == 0 { download(home, s.urls[i], to, raw, if i < s.md5.len() { s.md5[i].clone() } else { "" })? }
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Fs.close(move fd)?
+                    fail sacrebleu.input.io_error(kind, path)
+                }
+                sacrebleu.input.Quit { code, text } => {
+                    std.sys.Fs.close(move fd)?
+                    fail sacrebleu.input.Quit { code, text }
+                }
+            }
+            std.sys.Fs.close(move fd)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail sacrebleu.input.io_error(kind, guard)
+            _ => ?
+        }
+    }
+}
+
+priv fn download(home: Store, url: str, to: str, raw: str, md5: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    sacrebleu.log.info(home.quiet, "Downloading $url to $to")
+    let part = "$to.part"
+    let result = std.sys.Process.run_status(std.sys.Command {
+        program: "curl", args: ["-fsSL", "-o", part.clone(), "--", url.clone()], cwd: ".", stdout: .Null, stderr: .Capture, timeout_ns: 0
+    }) catch { _ => fail sacrebleu.input.crash("sacrebleu-blood: downloading needs the program `curl`") }
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Fs.remove(part) ?? ()
+        fail sacrebleu.input.crash("urllib.error.URLError: <urlopen error ${result.stderr.trim()}>")
+    }
+    try { std.sys.Fs.rename(part, to)? } catch { std.sys.IoError { kind, .. } => fail sacrebleu.input.io_error(kind, to) }
+    if md5 != "" {
+        let got = md5_of(to)?
+        if got != md5 {
+            sacrebleu.log.warning(home.quiet, "Fatal: MD5 sum of downloaded file was incorrect (got $got, expected $md5).")
+            sacrebleu.log.warning(home.quiet, "Please manually delete ${sacrebleu.text.quoted(to)} and rerun the command.")
+            sacrebleu.log.warning(home.quiet, "If the problem persists, the tarball may have changed, in which case, please contact the SacreBLEU maintainer.")
+            fail sacrebleu.input.Quit { code: 1, text: "" }
+        }
+    }
+    sacrebleu.log.info(home.quiet, "Extracting $to to $raw")
+    if to.ends_with(".tar.gz") || to.ends_with(".tgz") { untar(to, raw)? }
+    else if to.ends_with(".zip") { unzip(to, raw)? }
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail sacrebleu.input.io_error(kind, path) }
+}
+
+priv fn md5_of(path: str) -> str needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let d = read(path)?
+    let sum = std.crypto.md5(d.view_of())
+    let out = std.bytes.Bytes.new()
+    for b in sum { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// Whether a name from an archive stays inside the folder it is unpacked to.
+pub fn is_inside(name: str) -> bool {
+    if name.starts_with("/") || name.contains("\\") { return false }
+    for part in name.split("/") { if part == ".." { return false } }
+    true
+}
+
+/// Unpack a gzipped tar archive piece by piece.
+pub fn untar(path: str, to: str) needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let packed = read(path)?
+    let unpacker = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    let r = tar.Reader.with_options(tar.Options.standard())
+    let from: u64 = 0
+    let plain: Vec<u8> = []
+    let file: Option<str> = .None
+    let content = std.bytes.Bytes.new()
+    try {
+        while from < packed.len() {
+            let end = std.num.min(from + 65536, packed.len())
+            while from < end {
+                plain.clear()
+                let (used, _) = unpacker.push_bounded(packed.view_of()[from..end], 1 << 20, mut plain)?
+                from += used
+                r.push(plain.view_of())
+                loop {
+                    match r.next()? {
+                        .Entry { header } => {
+                            let name = joined(to, header.path)
+                            if header.kind is .Directory {
+                                make_dirs(name)?
+                                file = .None
+                            } else if header.kind is .Regular {
+                                file = .Some(name)
+                                content.clear()
+                            } else { file = .None }
+                        }
+                        .Data { at, len } => { if file.is_some() { content.push_bytes(r.buffer()[at..at + len]) } }
+                        .EntryEnd => {
+                            if file is .Some(name) { write(name, content.view_of())? }
+                            file = .None
+                        }
+                        .NeedMore | .End => break
+                    }
+                }
+                if used == 0 && plain.len() == 0 { break }
+            }
+            from = end
+        }
+    } catch {
+        sacrebleu.input.Quit { code, text } => fail sacrebleu.input.Quit { code, text }
+        _ => fail sacrebleu.input.crash("tarfile.ReadError: $path is not a proper archive")
+    }
+}
+
+pub fn unzip(path: str, to: str) needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let big: u64 = 1 << 32
+    let opts = zip.Options { max_archive_bytes: big, max_entry_bytes: big, max_inflated_bytes: big, max_inflate_bytes: big }
+    let raw = read(path)?
+    try {
+        let archive = zip.Archive.from_bytes_with(raw.view_of(), opts)?
+        for i in 0..archive.entries().len() {
+            let name = archive.entries()[i].path.clone()
+            if !is_inside(name) { continue }
+            if name.ends_with("/") { make_dirs(joined(to, name[0..name.len() - 1].clone()))? }
+            else { write(joined(to, name), archive.bytes_at(i, opts)?.view_of())? }
+        }
+    } catch {
+        sacrebleu.input.Quit { code, text } => fail sacrebleu.input.Quit { code, text }
+        _ => fail sacrebleu.input.crash("zipfile.BadZipFile: File is not a zip file")
+    }
+}
+
+/// Write a file, with the folders it needs.
+priv fn write(path: str, d: [u8]) needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    if (try path.rfind("/")).ok() is .Some(i) { make_dirs(path[0..i].clone())? }
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        try { std.sys.Fs.write_all(fd, d)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Fs.close(move fd)?
+                fail sacrebleu.input.io_error(kind, path)
+            }
+        }
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail sacrebleu.input.io_error(kind, path)
+        _ => ?
+    }
+}
+
+/// The names of the fields of a pair.
+pub fn Set.fields(s: Set, home: Store, pair: Option<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    match s.class {
+        .Plain | .Tsv => ["src", "ref"]
+        .FakeSgml | .Addition => {
+            let .Some(name) = pair else { fail sacrebleu.input.crash("KeyError: None") }
+            let p = s.chosen(pair)?[0].clone()
+            let _ = name
+            let out: Vec<str> = ["src"]
+            if p.paths.len() == 2 { out.push("ref") } else { for i in 0..p.paths.len() - 1 { out.push("ref:$i") } }
+            if !s.name.starts_with("wmt08") { for x in ["docid", "genre", "origlang"] { out.push(x.clone()) } }
+            out
+        }
+        .Xml => {
+            s.fetch(home)?
+            let _ = s.chosen(pair)?
+            if pair.is_none() { fail sacrebleu.input.crash("KeyError: None") }
+            sacrebleu.wmt.read(joined(s.raw_dir(home), s.chosen(pair)?[0].paths[0]))?.map({ f => f.name.clone() })
+        }
+    }
+}
+
+/// The plain text files of a pair, one for each field.
+pub fn Set.files(s: Set, home: Store, pair: Option<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    let out: Vec<str> = []
+    for f in s.fields(home, pair)? { out.push(s.text_path(home, pair ?? "None", f)) }
+    for f in out { if !exists(f) { s.unpack(home, pair)? } }
+    out
+}
+
+/// The files with the references that count.
+pub fn Set.reference_files(s: Set, home: Store, pair: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    let files = s.files(home, .Some(pair.clone()))?
+    let fields = s.fields(home, .Some(pair.clone()))?
+    let allowed: Vec<str> = []
+    if s.class is .Xml {
+        let own: Option<Vec<str>> = match s.pair(pair) { .Some(p) => p.refs.clone(), .None => .None }
+        for r in own ?? s.refs.clone() { allowed.push(if r == "" { "ref" } else { "ref:$r" }) }
+    }
+    let out: Vec<str> = []
+    for i in 0..files.len() {
+        if if s.class is .Xml { allowed.contains(fields[i]) } else { fields[i].starts_with("ref") } { out.push(files[i].clone()) }
+    }
+    out
+}
+
+/// Turn the raw files of a pair, or of all pairs, into plain text.
+priv fn Set.unpack(s: Set, home: Store, pair: Option<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    s.fetch(home)?
+    let raw = s.raw_dir(home)
+    for p in s.chosen(pair)? {
+        let name = p.name.clone()
+        if s.class is .Xml {
+            for f in sacrebleu.wmt.read(joined(raw, p.paths[0]))? {
+                let to = s.text_path(home, name, f.name)
+                if size_of(to) == 0 { write(to, f.text.view_of())? }
+            }
+            continue
+        }
+        let fields = s.fields(home, .Some(name.clone()))?
+        for i in 0..fields.len() {
+            let field = fields[i].clone()
+            // The source also tells about the documents.
+            let meta = i >= p.paths.len()
+            let path = if meta { p.paths[0].clone() } else { p.paths[i].clone() }
+            let column: u64 = if field == "src" { 0 } else { 1 }
+            if s.class is .Tsv {
+                if sacrebleu.text.position(path, ":") is .Some(at) {
+                    column = (sacrebleu.number.parse_int(path[0..at].clone()) ?? 0).to_u64()
+                    path = path[at + 1..].clone()
+                }
+            }
+            let from = joined(raw, path)
+            let text = std.bytes.Bytes.new()
+            let _ = sacrebleu.input.read_file(from, sacrebleu.input.Codec.utf8(), mut text)?
+            let out = std.bytes.Bytes.new()
+            let marked = s.class is .FakeSgml || from.ends_with(".sgm")
+            if meta { document_field(text.view_of(), field, mut out) }
+            else if s.class is .Tsv { one_column(text.view_of(), column, mut out)? }
+            else if (s.class is .FakeSgml || s.class is .Addition) && marked { segments(text.view_of(), mut out) }
+            else {
+                for l in sacrebleu.input.lines(text, 0, false) {
+                    out.push_bytes(l.of(text.view_of()))
+                    out.push_byte('\n')
+                }
+            }
+            write(s.text_path(home, name, field), out.view_of())?
+        }
+    }
+}
+
+/// Append a line with single spaces between its words.
+pub fn push_clean(d: [u8], mut out: std.bytes.Bytes) {
+    let words: Vec<sacrebleu.text.Span> = []
+    sacrebleu.text.split_words(d, mut words)
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_bytes(words[i].of(d))
+    }
+    out.push_byte('\n')
+}
+
+/// Whether the line `from..` of `d` starts with `what`.
+pub fn starts(d: [u8], from: u64, what: [u8]) -> bool {
+    from + what.len <= d.len() && std.bytes.eq(d[from..from + what.len], what)
+}
+
+/// The first place of `what` in `d`, at `from` or later.
+priv fn next(d: [u8], from: u64, what: [u8]) -> Option<u64> {
+    let i = from
+    while i + what.len <= d.len() {
+        i = std.bytes.find_byte(d, i, d.len(), what[0])
+        if starts(d, i, what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The text of each `<seg>` line.
+pub fn segments(d: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let joined_line = std.bytes.Bytes.new()
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        if starts(d, i, b"<seg ") {
+            let line = d[i..end]
+            let open = std.bytes.find_byte(line, 0, line.len(), '>') + 1
+            let last: Option<u64> = .None
+            let at = open
+            while next(line, at, b"</seg>") is .Some(k) {
+                last = .Some(k)
+                at = k + 1
+            }
+            if last is .Some(k) {
+                joined_line.clear()
+                joined_line.push_bytes(line[open..k])
+                joined_line.push_bytes(line[k + 6..])
+                push_clean(joined_line.view_of(), mut out)
+            } else { push_clean(line, mut out) }
+        }
+        i = end + 1
+    }
+}
+
+/// An attribute of the document, once for each of its segments.
+pub fn document_field(d: [u8], field: str, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let mark = "$field=\""
+    let value = std.bytes.Bytes.new()
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        let line = d[i..end]
+        if starts(d, i, b"<doc ") {
+            if next(line, 0, mark) is .Some(k) {
+                let from = k + mark.len()
+                let close = std.bytes.find_byte(line, from, line.len(), '"')
+                if close < line.len() {
+                    value.clear()
+                    value.push_bytes(line[from..close])
+                }
+            }
+        } else if starts(d, i, b"<seg ") {
+            out.push_bytes(value.view_of())
+            out.push_byte('\n')
+        }
+        i = end + 1
+    }
+}
+
+priv fn one_column(d: [u8], column: u64, mut out: std.bytes.Bytes) fails { sacrebleu.input.Quit } {
+    let i: u64 = 0
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        let from = i
+        for _ in 0..column {
+            from = std.bytes.find_byte(d, from, end, '\t') + 1
+            if from > end { fail sacrebleu.input.crash("IndexError: list index out of range") }
+        }
+        out.push_bytes(d[from..std.bytes.find_byte(d, from, end, '\t')])
+        out.push_byte('\n')
+        i = end + 1
+    }
+}
