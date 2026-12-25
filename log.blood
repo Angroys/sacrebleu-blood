@@ -1,0 +1,12 @@
+/// Messages on standard error, as Python's `logging` prints them.
+namespace sacrebleu.log
+
+/// Something worth knowing; `--quiet` hides it.
+pub fn info(quiet: bool, text: str) needs { std.sys.Stdio } {
+    if !quiet { std.sys.Stdio.eprintln("sacreBLEU: $text") }
+}
+
+/// A warning or an error; with `--quiet` it comes without the name in front.
+pub fn warning(quiet: bool, text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if quiet { text.clone() } else { "sacreBLEU: $text" })
+}

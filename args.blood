@@ -1,0 +1,512 @@
+/// The command line, read and explained the way Python's `argparse` does it.
+namespace sacrebleu.args
+
+@derive(Copy, Eq)
+pub enum Takes { Nothing, One, Any, Some }
+
+@derive(Copy, Eq)
+pub enum Type { Text, Int, Float }
+
+priv struct Opt {
+    /// Empty for the references.
+    names: Vec<str>
+    field: str
+    takes: Takes
+    kind: Type
+    choices: Vec<str>
+    help: str
+    group: u64
+}
+
+priv struct Spec {
+    opts: Vec<Opt> = []
+    groups: Vec<str> = []
+}
+
+/// What the command line says. Fields that were not given are missing.
+pub struct Given {
+    pub values: Map<str, Vec<str>> = Map.new()
+}
+
+/// The program ends here with something to print.
+pub struct Stop {
+    pub code: u8
+    pub text: str
+}
+
+/// The command line makes no sense.
+priv struct Bad { why: str }
+
+priv fn spec() -> Spec {
+    let s = Spec {}
+    let last: Vec<Opt> = []
+    for line in sacrebleu.options.TABLE.split("\n") {
+        if line.starts_with("= ") {
+            s.groups.push(line[2..].clone())
+            continue
+        }
+        let f = line.split("\t")
+        let names: Vec<str> = if f[0].starts_with("-") { f[0].split(" ") } else { [] }
+        let o = Opt {
+            names
+            field: f[1].clone()
+            takes: match f[2] { "0" => .Nothing, "1" => .One, "*" => .Any, _ => .Some }
+            kind: match f[3] { "int" => .Int, "float" => .Float, _ => .Text }
+            choices: if f[4] == "" { [] } else { f[4].split(",") }
+            help: f[5].clone()
+            group: s.groups.len() - 1
+        }
+        // The original adds this one after all others.
+        if o.field == "version" { last.push(o) } else { s.opts.push(o) }
+    }
+    s.opts.append_move(last)
+    s
+}
+
+pub fn Given.has(g: Given, field: str) -> bool { g.values.contains(field) }
+
+pub fn Given.text(g: Given, field: str) -> Option<str> {
+    match g.values.get_view(field) {
+        .Some(v) => if v.len() > 0 { .Some(v[0].clone()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Given.list(g: Given, field: str) -> Vec<str> { g.values.get_cloned(field) ?? [] }
+
+pub fn Given.int(g: Given, field: str, default: i64) -> i64 {
+    match g.text(field) {
+        .Some(s) => sacrebleu.number.parse_int(s) ?? default
+        .None => default
+    }
+}
+
+/// One way to read an argument that looks like an option.
+priv struct Reading {
+    /// The option's place in the list, or `None` when there is no such option.
+    opt: Option<u64>
+    name: str
+    /// Whether an `=` came before the value.
+    equals: bool = false
+    value: Option<str> = .None
+}
+
+/// The option called exactly `name`.
+priv fn Spec.named(s: Spec, name: str) -> Option<u64> {
+    for i in 0..s.opts.len() {
+        for n in s.opts[i].names { if n == name { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn is_negative(a: str) -> bool {
+    let i: u64 = if a.len() > 1 && a.byte(1) == '.' { 2 } else { 1 }
+    a.starts_with("-") && a.len() > i && a.byte(i) >= '0' && a.byte(i) <= '9'
+}
+
+/// How `a` can be read as an option; nothing means it is a plain argument.
+priv fn Spec.readings(s: Spec, a: str) -> Vec<Reading> {
+    if !a.starts_with("-") { return [] }
+    let exact = s.named(a)
+    if exact.is_some() { return [Reading { opt: exact, name: a.clone() }] }
+    if a.len() == 1 { return [] }
+    let cut = sacrebleu.text.position(a, "=")
+    let head = a.clone()
+    let value: Option<str> = .None
+    if cut is .Some(at) {
+        head = a[0..at].clone()
+        value = .Some(a[at + 1..].clone())
+        let known = s.named(head)
+        if known.is_some() { return [Reading { opt: known, name: head, equals: true, value }] }
+    }
+    let out: Vec<Reading> = []
+    let long = a.starts_with("--")
+    // The first two characters, which may be a short option with its value right behind it.
+    let two = 1 + sacrebleu.text.at(a, 1).len
+    for i in 0..s.opts.len() {
+        for n in s.opts[i].names {
+            if !long && n == a[0..two] {
+                out.push(Reading { opt: .Some(i), name: n.clone(), value: .Some(a[two..].clone()) })
+            } else if n.starts_with(head) {
+                out.push(Reading { opt: .Some(i), name: n.clone(), equals: value.is_some(), value: value.clone() })
+            }
+        }
+    }
+    if out.len() > 0 { return out }
+    if is_negative(a) || a.contains(" ") { return [] }
+    [Reading { opt: .None, name: a.clone() }]
+}
+
+priv fn Opt.title(o: Opt) -> str { if o.names.len() > 0 { sacrebleu.text.joined(o.names, "/") } else { o.field.clone() } }
+
+priv fn Opt.bad(o: Opt, why: str) -> Bad { Bad { why: "argument ${o.title()}: $why" } }
+
+/// How many of the arguments from `from` on the option takes. `plain` tells which are not options.
+priv fn Opt.count(o: Opt, plain: Vec<u8>, from: u64) -> u64 fails { Bad } {
+    let n: u64 = 0
+    while from + n < plain.len() && plain[from + n] == 'A' { n += 1 }
+    match o.takes {
+        .Nothing => 0
+        .Any => n
+        .One => {
+            if n == 0 { fail o.bad("expected one argument") }
+            1
+        }
+        .Some => {
+            if n == 0 { fail o.bad("expected at least one argument") }
+            n
+        }
+    }
+}
+
+/// Store the values of an option after checking them.
+priv fn take(s: Spec, mut g: Given, i: u64, move values: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Bad, Stop } {
+    let o = s.opts[i]
+    for v in values {
+        if o.kind is .Int && sacrebleu.number.parse_int(v).is_none() {
+            fail o.bad("invalid int value: ${sacrebleu.text.quoted(v)}")
+        }
+        if o.kind is .Float && sacrebleu.number.parse_float(v).is_none() {
+            fail o.bad("invalid float value: ${sacrebleu.text.quoted(v)}")
+        }
+    }
+    if o.choices.len() > 0 {
+        for v in values {
+            if o.choices.contains(v) { continue }
+            let all = sacrebleu.text.joined(o.choices.map({ c => sacrebleu.text.quoted(c) }), ", ")
+            let near = match closest(v, o.choices) {
+                .Some(c) => ", maybe you meant ${sacrebleu.text.quoted(c)}?"
+                .None => ""
+            }
+            fail o.bad("invalid choice: ${sacrebleu.text.quoted(v)}$near (choose from $all)")
+        }
+    }
+    let other = match o.field { "paired_ar" => "paired_bs", "paired_bs" => "paired_ar", _ => "" }
+    if other != "" && g.has(other) {
+        let .Some(k) = s.named(if other == "paired_ar" { "--paired-ar" } else { "--paired-bs" }) else { return }
+        fail o.bad("not allowed with argument ${s.opts[k].title()}")
+    }
+    if o.field == "help" { fail Stop { code: 0, text: s.help() } }
+    if o.field == "version" { fail Stop { code: 0, text: "${program()} 2.6.0\n" } }
+    g.values.insert(o.field.clone(), values)
+}
+
+/// Read the command line.
+pub fn parse(args: Vec<str>) -> Given needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Stop } {
+    let s = spec()
+    try { parse_with(s, args)? } catch {
+        Stop { code, text } => fail Stop { code, text }
+        Bad { why } => fail Stop { code: 2, text: "${s.usage()}${program()}: error: $why\n" }
+    }
+}
+
+priv fn parse_with(s: Spec, args: Vec<str>) -> Given needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Bad, Stop } {
+    let g = Given {}
+    let refs_at: u64 = 0
+    for i in 0..s.opts.len() { if s.opts[i].names.len() == 0 { refs_at = i } }
+    // `O` for an option, `A` for a plain argument, `-` for `--`.
+    let plain: Vec<u8> = []
+    let last_option: Option<u64> = .None
+    let ended = false
+    for a in args {
+        if ended { plain.push('A') }
+        else if a == "--" {
+            plain.push('-')
+            ended = true
+        } else if s.readings(a).len() == 0 { plain.push('A') }
+        else {
+            last_option = .Some(plain.len())
+            plain.push('O')
+        }
+    }
+    let extras: Vec<str> = []
+    let refs_done = false
+    let i: u64 = 0
+    while last_option is .Some(last) && i <= last {
+        let next = i
+        while plain[next] != 'O' { next += 1 }
+        if next != i {
+            if !refs_done {
+                refs_done = true
+                take(s, mut g, refs_at, plain_args(args, plain, i, next))?
+            } else { for k in i..next { extras.push(args[k].clone()) } }
+            i = next
+        }
+        i = option(s, mut g, args, plain, i, mut extras)?
+    }
+    if !refs_done { take(s, mut g, refs_at, plain_args(args, plain, i, args.len()))? }
+    else { for k in i..args.len() { extras.push(args[k].clone()) } }
+    if extras.len() > 0 { fail Bad { why: "unrecognized arguments: ${sacrebleu.text.joined(extras, " ")}" } }
+    g
+}
+
+/// The arguments `from..to` without the `--` between them.
+priv fn plain_args(args: Vec<str>, plain: Vec<u8>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in from..to { if plain[k] != '-' { out.push(args[k].clone()) } }
+    out
+}
+
+/// Read the option at `start` with its values; the answer is where the next argument is.
+priv fn option(
+    s: Spec, mut g: Given, args: Vec<str>, plain: Vec<u8>, start: u64, mut extras: Vec<str>,
+) -> u64 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { Bad, Stop } {
+    let all = s.readings(args[start])
+    if all.len() > 1 {
+        let names = sacrebleu.text.joined(all.map({ r => r.name.clone() }), ", ")
+        fail Bad { why: "ambiguous option: ${args[start]} could match $names" }
+    }
+    let name = all[0].name.clone()
+    let equals = all[0].equals
+    let value = all[0].value.clone()
+    let .Some(at) = all[0].opt else {
+        extras.push(args[start].clone())
+        return start + 1
+    }
+    // Several short options can share one argument; they count only once all of them are read.
+    let found: Vec<(u64, Vec<str>)> = []
+    let end = start + 1
+    loop {
+        let o = s.opts[at]
+        let .Some(v) = value.clone() else {
+            let n = o.count(plain, start + 1)?
+            end = start + 1 + n
+            let values: Vec<str> = []
+            for k in start + 1..end { values.push(args[k].clone()) }
+            found.push((at, values))
+            break
+        }
+        if !(o.takes is .Nothing) {
+            found.push((at, [v]))
+            break
+        }
+        if name.starts_with("--") || v == "" || equals || v.starts_with("-") {
+            fail o.bad("ignored explicit argument ${sacrebleu.text.quoted(v)}")
+        }
+        found.push((at, []))
+        let first = sacrebleu.text.at(v, 0).len
+        name = "-${v[0..first]}"
+        let .Some(next) = s.named(name) else {
+            extras.push("-$v")
+            break
+        }
+        at = next
+        let rest = v[first..].clone()
+        equals = rest.starts_with("=")
+        value = if rest == "" { .None } else if equals { .Some(rest[1..].clone()) } else { .Some(rest) }
+    }
+    for f in move found {
+        let (i, values) = f
+        take(s, mut g, i, values)?
+    }
+    end
+}
+
+/// How much two words have in common, as `difflib` counts it: twice the matching characters.
+priv fn matching(a: [u8], b: [u8]) -> u64 {
+    let best: u64 = 0
+    let at_a: u64 = 0
+    let at_b: u64 = 0
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let k: u64 = 0
+            while i + k < a.len() && j + k < b.len() && a[i + k] == b[j + k] { k += 1 }
+            if k > best {
+                best = k
+                at_a = i
+                at_b = j
+            }
+        }
+    }
+    if best == 0 { return 0 }
+    best + matching(a[0..at_a], b[0..at_b]) + matching(a[at_a + best..], b[at_b + best..])
+}
+
+/// The choice most like `word`, when one is close enough.
+priv fn closest(word: str, choices: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let top = 0.6
+    if word.len() > 200 { return .None }
+    for c in choices {
+        let ratio = 2.0 * matching(c, word).to_f64() / (c.len() + sacrebleu.text.count(word)).to_f64()
+        let wins = match best {
+            .Some(b) => ratio > top || (ratio == top && c > b)
+            .None => ratio >= top
+        }
+        if wins {
+            top = ratio
+            best = .Some(c.clone())
+        }
+    }
+    best
+}
+
+/// The name the program was called by.
+priv fn program() -> str needs { std.sys.Env } {
+    let .Some(raw) = std.os.argv0_bytes() else { return "sacrebleu-blood" }
+    let s = std.text.from_utf8_lossy(raw.view_of())
+    match (try s.rfind("/")).ok() {
+        .Some(i) => s[i + 1..].clone()
+        .None => s
+    }
+}
+
+/// How wide the terminal is, when the output goes to one.
+priv fn terminal_width() -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(1) { return .None }
+    try {
+        let fd = std.sys.Fs.open("/dev/tty", .Read)?
+        let columns = (std.sys.Tty.winsize(fd) ?? std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }).cols.to_u64()
+        std.sys.Fs.close(move fd)?
+        if columns > 0 { .Some(columns) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// How many characters fit a line of help.
+priv fn line_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let set = sacrebleu.number.parse_int(std.sys.Env.var("COLUMNS") ?? "") ?? 0
+    let wide: u64 = if set > 0 { set.to_u64() } else { terminal_width() ?? 80 }
+    if wide > 2 { wide - 2 } else { 0 }
+}
+
+/// What stands for the values of an option in the help.
+priv fn Opt.values(o: Opt) -> str {
+    let one = if o.choices.len() > 0 { "{${sacrebleu.text.joined(o.choices, ",")}}" }
+        else if o.names.len() > 0 { o.field.upper() }
+        else { o.field.clone() }
+    match o.takes {
+        .Nothing => ""
+        .One => one
+        .Any => "[$one ...]"
+        .Some => "$one [$one ...]"
+    }
+}
+
+/// Join the parts of the usage into lines of at most `width` characters. `start` stands before the indent of
+/// the first line.
+priv fn wrap_parts(start: str, parts: Vec<str>, indent: u64, width: u64, mut lines: Vec<str>) {
+    let line = start.clone()
+    let len = indent
+    for p in parts {
+        if len + p.len() > width && line != "" {
+            lines.push(line)
+            line = ""
+            len = indent
+        }
+        if line != "" { line.push(" ") }
+        line.push(p)
+        len += p.len() + 1
+    }
+    if line != "" { lines.push(line) }
+}
+
+priv fn Spec.usage(s: Spec) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let width = line_width()
+    let prog = program()
+    let parts: Vec<str> = []
+    let refs: Vec<str> = []
+    for o in s.opts {
+        if o.names.len() == 0 {
+            refs.push(o.values())
+            continue
+        }
+        let part = o.names[0].clone()
+        if !(o.takes is .Nothing) { part.push(" ${o.values()}") }
+        parts.push(match o.field {
+            "paired_ar" => "[$part |"
+            "paired_bs" => "$part]"
+            _ => "[$part]"
+        })
+    }
+    let size = sacrebleu.text.count(prog)
+    let whole = "${sacrebleu.text.joined(parts, " ")} ${sacrebleu.text.joined(refs, " ")}"
+    if 7 + size + 1 + whole.len() <= width { return "usage: $prog $whole\n" }
+    let lines: Vec<str> = []
+    let pad: u64 = 7
+    if (7 + size).to_f64() <= 0.75 * width.to_f64() {
+        pad = 7 + size + 1
+        let gap = "\n${" ".repeat(pad)}"
+        wrap_parts("usage: $prog", parts, pad, width, mut lines)
+        wrap_parts("", refs, pad, width, mut lines)
+        return "${sacrebleu.text.joined(lines, gap)}\n"
+    }
+    let all = parts.clone()
+    all.append_cloned(refs)
+    wrap_parts("", all, pad, width, mut lines)
+    if lines.len() > 1 {
+        lines.clear()
+        wrap_parts("", parts, pad, width, mut lines)
+        wrap_parts("", refs, pad, width, mut lines)
+    }
+    "usage: $prog\n       ${sacrebleu.text.joined(lines, "\n       ")}\n"
+}
+
+/// Break a help text into lines, as `textwrap.wrap` does. `|` marks places inside words to break at.
+priv fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    for word in text.split(" ") {
+        if chunks.len() > 0 { chunks.push(" ") }
+        for piece in word.split("|") { chunks.push(piece.clone()) }
+    }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < chunks.len() {
+        if chunks[i] == " " && lines.len() > 0 { i += 1 }
+        if i == chunks.len() { break }
+        let line = ""
+        while i < chunks.len() && line.len() + chunks[i].len() <= width {
+            line.push(chunks[i])
+            i += 1
+        }
+        if i < chunks.len() && chunks[i].len() > width {
+            // A word longer than a line is cut, after a dash if there is one.
+            let room = width - line.len()
+            let c = chunks[i].clone()
+            let cut = room
+            let k = std.num.min(room, c.len())
+            while k > 1 {
+                k -= 1
+                if c.byte(k) == '-' && c[0..k].clone().replace("-", "") != "" {
+                    cut = k + 1
+                    break
+                }
+            }
+            line.push(c[0..cut])
+            chunks.items.set(i, c[cut..].clone())
+        }
+        if line.ends_with(" ") { line = line[0..line.len() - 1].clone() }
+        if line != "" { lines.push(line) }
+    }
+    lines
+}
+
+priv fn Spec.help(s: Spec) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let width = line_width()
+    let out = s.usage()
+    out.push("\n${sacrebleu.options.DESCRIPTION}\n")
+    let longest: u64 = 0
+    let heads: Vec<str> = []
+    for o in s.opts {
+        let h = if o.names.len() == 0 { o.field.clone() } else { sacrebleu.text.joined(o.names, ", ") }
+        if o.names.len() > 0 && !(o.takes is .Nothing) { h.push(" ${o.values()}") }
+        longest = std.num.max(longest, h.len() + 2)
+        heads.push(h)
+    }
+    let most = std.num.min(24, if width > 24 { width - 20 } else { 4 })
+    let column = std.num.min(longest + 2, most)
+    let room = std.num.max(if width > column { width - column } else { 0 }, 11)
+    for g in 0..s.groups.len() {
+        out.push("\n${s.groups[g]}:\n")
+        for i in 0..s.opts.len() {
+            if s.opts[i].group != g { continue }
+            let lines = wrap_text(s.opts[i].help, room)
+            let h = heads[i]
+            out.push("  $h")
+            if h.len() + 4 <= column { out.push(" ".repeat(column - 2 - h.len())) }
+            else { out.push("\n${" ".repeat(column)}") }
+            out.push(sacrebleu.text.joined(lines, "\n${" ".repeat(column)}"))
+            out.push("\n")
+        }
+    }
+    out
+}

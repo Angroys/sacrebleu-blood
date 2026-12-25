@@ -1,0 +1,225 @@
+/// The XML files of WMT 2021 and later, which hold a source, its references and what the systems made of it.
+namespace sacrebleu.wmt
+
+/// One value for each segment, a line each.
+pub struct Field {
+    pub name: str
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub lines: Vec<sacrebleu.text.Span> = []
+}
+
+/// The segments one translator or system made of a document.
+priv struct Version {
+    /// Missing in some files.
+    name: Option<str>
+    ids: Vec<i64> = []
+    texts: Vec<str> = []
+}
+
+priv fn Version.get(v: Version, id: i64) -> Option<str> {
+    let k = v.ids.len()
+    // The last one of several wins.
+    while k > 0 {
+        k -= 1
+        if v.ids[k] == id { return .Some(v.texts[k].clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Part { Source, Reference, System }
+
+priv struct Doc {
+    id: Option<str>
+    origin: Option<str>
+    domain: Option<str>
+    testsuite: bool
+    source: Version = Version { name: .None }
+    refs: Vec<Version> = []
+    systems: Vec<Version> = []
+}
+
+priv fn Field.add(mut f: Field, s: str) {
+    let from = f.text.len()
+    sacrebleu.dataset.push_clean(s, mut f.text)
+    f.lines.push(sacrebleu.text.Span { from, to: f.text.len() - 1 })
+}
+
+priv fn ref_name(translator: Option<str>) -> str {
+    let t = translator ?? ""
+    if t == "" { "ref" } else { "ref:$t" }
+}
+
+/// Add a version, or start one of the same name again.
+priv fn open_version(mut all: Vec<Version>, move name: Option<str>) -> u64 {
+    for i in 0..all.len() {
+        if all[i].name == name {
+            all[i].ids.clear()
+            all[i].texts.clear()
+            return i
+        }
+    }
+    all.push(Version { name })
+    all.len() - 1
+}
+
+priv fn value(t: xml.Token, b: [u8], name: str) -> Option<str> {
+    match t.attr(b, name) {
+        .Some(a) => .Some(a.value(b))
+        .None => .None
+    }
+}
+
+/// All fields of a file, in the order of the original. References come in the order of the file, where the
+/// original leaves their order to chance.
+pub fn read(path: str) -> Vec<Field> needs { std.sys.Fs } fails { sacrebleu.input.Quit } {
+    let raw = std.bytes.Bytes.new()
+    let _ = sacrebleu.input.read_file(path, sacrebleu.input.Codec.utf8(), mut raw)?
+    let docs: Vec<Doc> = []
+    let source_langs: Vec<Option<str>> = []
+    let ref_langs: Vec<Option<str>> = []
+    let translators: Vec<Option<str>> = []
+    let part: Option<Part> = .None
+    // Which of the references or systems of the document is being read.
+    let which: u64 = 0
+    let id: Option<i64> = .None
+    let depth: u64 = 0
+    let text = std.bytes.Bytes.new()
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: 1 << 30 })
+    s.push(raw.view_of())
+    s.finish()
+    try {
+        loop {
+            let t = match s.next()? {
+                .Token { token } => token
+                .NeedMore | .Eof => break
+            }
+            let b = s.buffer()
+            let starts = t.kind is .StartTag || t.kind is .EmptyTag
+            // Only the text before the first element inside a segment counts.
+            if id.is_some() {
+                if starts || t.kind is .EndTag {
+                    if t.kind is .StartTag { depth += 1 }
+                    else if t.kind is .EndTag {
+                        if depth > 0 { depth -= 1 } else {
+                            keep(mut docs, part, which, id, text)
+                            id = .None
+                        }
+                    }
+                    if starts && id.is_some() { text.push_byte(0) }
+                    continue
+                }
+                if t.kind is .Text { xml.decode_into(t.content(b), mut text) }
+                else if t.kind is .Cdata { text.push_bytes(t.content(b)) }
+                continue
+            }
+            if starts && t.named(b, "doc") {
+                docs.push(Doc {
+                    id: value(t, b, "id"), origin: value(t, b, "origlang"), domain: value(t, b, "domain")
+                    testsuite: value(t, b, "testsuite").is_some()
+                })
+            } else if starts && t.named(b, "src") {
+                note(mut source_langs, value(t, b, "lang"))
+                part = .Some(.Source)
+            } else if starts && t.named(b, "ref") {
+                note(mut ref_langs, value(t, b, "lang"))
+                note(mut translators, value(t, b, "translator"))
+                if docs.len() > 0 { which = open_version(mut docs[docs.len() - 1].refs, value(t, b, "translator")) }
+                part = .Some(.Reference)
+            } else if starts && t.named(b, "hyp") {
+                if docs.len() > 0 { which = open_version(mut docs[docs.len() - 1].systems, value(t, b, "system")) }
+                part = .Some(.System)
+            } else if starts && t.named(b, "seg") {
+                let n = sacrebleu.number.parse_int(value(t, b, "id") ?? "")
+                if n.is_none() { fail sacrebleu.input.crash("ValueError: a segment has no number") }
+                text.clear()
+                depth = 0
+                if t.kind is .EmptyTag { keep(mut docs, part, which, n, text) } else { id = n }
+            } else if t.kind is .EndTag && (t.named(b, "src") || t.named(b, "ref") || t.named(b, "hyp")) { part = .None }
+        }
+    } catch {
+        sacrebleu.input.Quit { code, text } => fail sacrebleu.input.Quit { code, text }
+        _ => fail sacrebleu.input.crash("lxml.etree.XMLSyntaxError: $path is not well-formed XML")
+    }
+    if source_langs.len() != 1 { fail sacrebleu.input.crash("AssertionError: Multiple source languages found in the file: $path") }
+    if ref_langs.len() != 1 {
+        fail sacrebleu.input.crash("AssertionError: Found ${ref_langs.len()} reference languages found in the file: $path")
+    }
+    collect(docs, translators)?
+}
+
+priv fn note(mut seen: Vec<Option<str>>, move v: Option<str>) { if !seen.contains(v) { seen.push(v) } }
+
+/// Put a finished segment where it belongs.
+priv fn keep(mut docs: Vec<Doc>, part: Option<Part>, which: u64, id: Option<i64>, text: std.bytes.Bytes) {
+    let .Some(p) = part else { return }
+    if docs.len() == 0 { return }
+    let all = text.view_of()
+    let s = std.text.from_utf8_lossy(all[0..std.bytes.find_byte(all, 0, all.len(), 0)])
+    let last = docs.len() - 1
+    let n = id ?? 0
+    match p {
+        .Source => {
+            docs[last].source.ids.push(n)
+            docs[last].source.texts.push(s)
+        }
+        .Reference => {
+            docs[last].refs[which].ids.push(n)
+            docs[last].refs[which].texts.push(s)
+        }
+        .System => {
+            docs[last].systems[which].ids.push(n)
+            docs[last].systems[which].texts.push(s)
+        }
+    }
+}
+
+priv fn collect(docs: Vec<Doc>, translators: Vec<Option<str>>) -> Vec<Field> fails { sacrebleu.input.Quit } {
+    let source = Field { name: "src" }
+    let refs = translators.map({ t => Field { name: ref_name(t) } })
+    let ids = Field { name: "docid" }
+    let origins = Field { name: "origlang" }
+    let domains = Field { name: "domain" }
+    let systems: Vec<Field> = []
+    let has_domain = false
+    for d in docs {
+        if d.testsuite { continue }
+        let order = d.source.ids.clone()
+        order.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let before: Option<i64> = .None
+        for id in order {
+            if before == .Some(id) { continue }
+            before = .Some(id)
+            let any = false
+            for r in d.refs { if (r.get(id) ?? "") != "" { any = true } }
+            if !any { continue }
+            for k in 0..translators.len() {
+                let value = ""
+                for r in d.refs { if r.name == translators[k] { value = r.get(id) ?? "" } }
+                refs[k].add(value)
+            }
+            source.add(d.source.get(id) ?? "")
+            for y in d.systems {
+                let .Some(value) = y.get(id) else { fail sacrebleu.input.crash("KeyError: $id") }
+                let name = y.name.clone() ?? "None"
+                let at = systems.len()
+                for k in 0..systems.len() { if systems[k].name == name { at = k } }
+                if at == systems.len() { systems.push(Field { name }) }
+                systems[at].add(value)
+            }
+            let .Some(doc_id) = d.id.clone() else { fail sacrebleu.input.crash("KeyError: 'id'") }
+            let .Some(origin) = d.origin.clone() else { fail sacrebleu.input.crash("KeyError: 'origlang'") }
+            ids.add(doc_id)
+            origins.add(origin)
+            domains.add(d.domain.clone() ?? "")
+            has_domain = d.domain.is_some()
+        }
+    }
+    let out: Vec<Field> = [source]
+    out.append_move(refs)
+    out.push(ids)
+    out.push(origins)
+    out.append_move(systems)
+    if has_domain { out.push(domains) }
+    out
+}

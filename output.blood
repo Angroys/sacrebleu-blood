@@ -1,0 +1,338 @@
+/// Everything that goes to standard output: colours, single scores and tables.
+namespace sacrebleu.output
+
+/// Text on its way to standard output.
+pub struct Out {
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether colours are used at all; `--no-color` and `NO_COLOR` turn them off.
+    pub color: bool = true
+}
+
+pub fn Out.new(color: bool) -> Out { Out { color } }
+
+/// Print a line.
+pub fn Out.line(mut o: Out, s: str) needs { std.sys.Stdio } {
+    o.text.push_str(s)
+    o.text.push_byte('\n')
+    if o.text.len() > 65536 { o.flush() }
+}
+
+/// Print bytes as they are.
+pub fn Out.bytes(mut o: Out, d: [u8]) needs { std.sys.Stdio } {
+    o.text.push_bytes(d)
+    if o.text.len() > 65536 { o.flush() }
+}
+
+/// Write out what has gathered. Colour codes only go to a terminal.
+pub fn Out.flush(mut o: Out) needs { std.sys.Stdio } {
+    let all = o.text.view_of()
+    if o.color && std.bytes.find_byte(all, 0, all.len(), 27) < all.len() && !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.write_out(without_codes(all).view_of()) ?? ()
+    } else { std.sys.Stdio.write_out(all) ?? () }
+    o.text.clear()
+}
+
+/// Finish the output; a terminal is told to go back to its usual colours.
+pub fn Out.finish(mut o: Out) needs { std.sys.Stdio } {
+    if o.color && std.sys.Stdio.is_tty(1) { o.text.push_str("\x1b[0m") }
+    o.flush()
+}
+
+/// Where the terminal code at `i` ends, or `i` when there is none.
+priv fn code_end(d: [u8], i: u64) -> u64 {
+    if d[i] != 27 || i + 1 >= d.len() { return i }
+    let k = i + 2
+    if d[i + 1] == ']' {
+        while k < d.len() && d[k] != 7 { k += 1 }
+        return if k < d.len() { k + 1 } else { i }
+    }
+    if d[i + 1] != '[' { return i }
+    while k < d.len() && (d[k] >= '0' && d[k] <= '9' || d[k] == ';') { k += 1 }
+    if k < d.len() && (d[k] | 32) >= 'a' && (d[k] | 32) <= 'z' { k + 1 } else { i }
+}
+
+priv fn without_codes(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let end = code_end(d, i)
+        if end > i { i = end } else {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Color { Red, Green, Yellow, Cyan }
+
+pub fn Out.paint(o: Out, s: str, color: Color) -> str {
+    if !o.color { return s.clone() }
+    let code = match color { .Red => "31", .Green => "32", .Yellow => "33", .Cyan => "36" }
+    "\x1b[${code}m$s\x1b[0m"
+}
+
+/// A score as one line, or as JSON.
+pub fn formatted(s: sacrebleu.metric.Score, width: u64, only: bool, signature: str, json: bool) -> str {
+    let sc = sacrebleu.number.fixed(s.score, width)
+    let interval = ""
+    let mean = ""
+    let ci = ""
+    if s.mean > 0.0 {
+        mean = sacrebleu.number.fixed(s.mean, width)
+        ci = sacrebleu.number.fixed(s.ci, width)
+        interval = "μ = $mean ± $ci"
+        sc = "$sc ($interval)"
+    }
+    if only { return sc }
+    if !json {
+        let head = if signature == "" { s.name.clone() } else { "${s.name}|$signature" }
+        let tail = if s.verbose == "" { "" } else { " ${s.verbose}" }
+        return "$head = $sc$tail"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n \"name\": ")
+    sacrebleu.text.push_json(mut out, s.name, false)
+    out.push_str(",\n \"score\": ${sacrebleu.number.repr(sacrebleu.number.rounded(s.score, width))}")
+    field(mut out, "signature", signature)
+    if interval != "" {
+        out.push_str(",\n \"confidence_mean\": ${sacrebleu.number.repr(sacrebleu.number.rounded(s.mean, width))}")
+        out.push_str(",\n \"confidence_var\": ${sacrebleu.number.repr(sacrebleu.number.rounded(s.ci, width))}")
+        field(mut out, "confidence", interval)
+    }
+    if s.verbose != "" { field(mut out, "verbose_score", s.verbose) }
+    for part in signature.split("|") {
+        let half = part.split(":")
+        field(mut out, half[0], half[1])
+    }
+    out.push_str("\n}")
+    out.into_str_lossy()
+}
+
+priv fn field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\n ")
+    sacrebleu.text.push_json(mut out, name, false)
+    out.push_str(": ")
+    sacrebleu.text.push_json(mut out, value, false)
+}
+
+/// Colour every `(μ = 1.2 ± 3.4)`.
+priv fn Out.paint_interval(o: Out, s: str) -> str {
+    let .Some(at) = sacrebleu.text.position(s, "(μ = ") else { return s.clone() }
+    let .Some(end) = sacrebleu.text.position(s[at..], ")") else { return s.clone() }
+    let part = s[at..at + end + 1].clone()
+    for i in "(μ = ".len()..part.len() - 1 {
+        let c = part.byte(i)
+        if c >= 'a' && c <= 'z' { return s.clone() }
+    }
+    "${s[0..at]}${o.paint(part, .Cyan)}${s[at + end + 1..]}"
+}
+
+/// Print the scores of a single system.
+pub fn Out.single(mut o: Out, results: Vec<str>, json: bool) needs { std.sys.Stdio } {
+    if json {
+        if results.len() == 1 { o.line(results[0]) }
+        else { o.line("[\n${sacrebleu.text.joined(results, ",\n")}\n]") }
+        return
+    }
+    let lines: Vec<str> = []
+    let marked = results[0].contains("μ")
+    for r in results { lines.push(if marked { o.paint_interval(r) } else { r.clone() }) }
+    if lines.len() == 1 {
+        o.line(lines[0])
+        return
+    }
+    // The equals signs go below each other.
+    let at: Vec<u64> = []
+    for l in lines {
+        match sacrebleu.text.position(l, "=") {
+            .Some(p) => at.push(p - 1)
+            .None => o.line(l)
+        }
+    }
+    let widest: u64 = 0
+    for i in 0..at.len() { widest = std.num.max(widest, sacrebleu.text.count(lines[i][0..std.num.min(at[i], lines[i].len())])) }
+    for i in 0..at.len() {
+        let cut = std.num.min(at[i], lines[i].len())
+        o.line("${sacrebleu.text.right(lines[i][0..cut].clone(), widest)}${lines[i][cut..]}")
+    }
+}
+
+/// A column of a table: its title and its cells.
+pub struct Column {
+    pub title: str
+    pub cells: Vec<str>
+}
+
+/// How many characters of `s` show.
+priv fn shown(s: str) -> u64 { sacrebleu.text.count(without_codes(s).view_of()) }
+
+/// What a column holds, from the most special to the most general.
+priv const EMPTY: u8 = 0
+
+priv const TRUTH: u8 = 1
+
+priv const WHOLE: u8 = 2
+
+priv const FRACTION: u8 = 3
+
+priv const TEXT: u8 = 4
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// `1,234,567.89`; the commas may be missing if there are at most three digits.
+priv fn has_thousands(s: str) -> bool {
+    let body = if s.starts_with("+") || s.starts_with("-") { s[1..].clone() } else { s.clone() }
+    let point = sacrebleu.text.position(body, ".")
+    let head = body[0..point ?? body.len()].clone()
+    if point is .Some(p) && !is_digits(body[p + 1..].clone()) { return false }
+    if head == "" { return body == s && (body == "" || body.len() > 1) }
+    let groups = head.split(",")
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !is_digits(g) || g == "" || g.len() > 3 || (i > 0 && g.len() != 3) { return false }
+    }
+    true
+}
+
+priv fn kind_of(cell: str) -> u8 {
+    let s = std.text.from_utf8_lossy(without_codes(cell).view_of())
+    if s == "" { return EMPTY }
+    if s == "True" || s == "False" { return TRUTH }
+    if sacrebleu.number.parse_int(s).is_some() { return WHOLE }
+    let grouped = has_thousands(s)
+    if grouped && !s.contains(".") { return WHOLE }
+    let fraction = match sacrebleu.number.parse_float(s) {
+        .Some(v) => v.is_finite() || s.lower() == "inf" || s.lower() == "-inf" || s.lower() == "nan"
+        .None => false
+    }
+    if fraction || grouped { FRACTION } else { TEXT }
+}
+
+/// Put spaces around `s` until `width` characters show; the odd one goes to the right.
+priv fn centred(s: str, width: u64) -> str {
+    let have = shown(s)
+    if have >= width { return s.clone() }
+    let gap = width - have
+    "${" ".repeat(gap / 2)}$s${" ".repeat(gap - gap / 2)}"
+}
+
+priv fn to_right(s: str, width: u64) -> str {
+    let have = shown(s)
+    if have >= width { s.clone() } else { "${" ".repeat(width - have)}$s" }
+}
+
+/// Lay the columns out as `tabulate` does: with lines around the cells, or for LaTeX.
+pub fn table(columns: Vec<Column>, latex: bool, width: u64) -> str {
+    let codes = false
+    for c in columns {
+        if c.title.contains("\x1b[") { codes = true }
+        for x in c.cells { if x.contains("\x1b[") { codes = true } }
+    }
+    let widths: Vec<u64> = []
+    // Each cell is a list of lines.
+    let cells: Vec<Vec<Vec<str>>> = []
+    for c in columns {
+        let kind = EMPTY + 1
+        for x in c.cells { kind = std.num.max(kind, kind_of(x)) }
+        let w = shown(c.title) + 2
+        let column: Vec<Vec<str>> = []
+        for x in c.cells {
+            let s = if kind == FRACTION { as_fraction(x, codes, width) } else { x.clone() }
+            let parts: Vec<str> = []
+            for l in std.text.from_utf8_lossy(sacrebleu.text.strip(s)).split("\n") {
+                w = std.num.max(w, shown(l))
+                parts.push(l.clone())
+            }
+            column.push(parts)
+        }
+        widths.push(w)
+        cells.push(column)
+    }
+    let lines: Vec<str> = []
+    if latex { lines.push("\\begin{tabular}{r${"c".repeat(columns.len() - 1)}}\n\\toprule") }
+    else { lines.push(rule(widths, "╒", "═", "╤", "╕")) }
+    let titles: Vec<str> = []
+    for i in 0..columns.len() {
+        titles.push(if i == 0 { to_right(columns[i].title, widths[i]) } else { centred(columns[i].title, widths[i]) })
+    }
+    lines.push(row(titles, latex))
+    lines.push(if latex { "\\midrule" } else { rule(widths, "╞", "═", "╪", "╡") })
+    let n = columns[0].cells.len()
+    for r in 0..n {
+        let height: u64 = 1
+        for c in cells { height = std.num.max(height, c[r].len()) }
+        for h in 0..height {
+            let line: Vec<str> = []
+            for i in 0..columns.len() {
+                let s = if h < cells[i][r].len() { cells[i][r][h].clone() } else { "" }
+                line.push(if i == 0 { to_right(s, widths[i]) } else { centred(s, widths[i]) })
+            }
+            lines.push(row(line, latex))
+        }
+        if !latex && r + 1 < n { lines.push(rule(widths, "├", "─", "┼", "┤")) }
+    }
+    lines.push(if latex { "\\bottomrule\n\\end{tabular}" } else { rule(widths, "╘", "═", "╧", "╛") })
+    sacrebleu.text.joined(lines, "\n")
+}
+
+/// A cell of a column of numbers.
+priv fn as_fraction(cell: str, codes: bool, width: u64) -> str {
+    if codes {
+        let raw = std.text.from_utf8_lossy(without_codes(cell).view_of())
+        return match sacrebleu.number.parse_float(raw) {
+            .Some(v) => if raw == "" { cell.clone() } else { cell.replace(raw, python_fixed(v, width)) }
+            .None => cell.clone()
+        }
+    }
+    match sacrebleu.number.parse_float(cell.replace(",", "")) {
+        .Some(v) => python_fixed(v, width)
+        .None => cell.clone()
+    }
+}
+
+priv fn python_fixed(v: f64, width: u64) -> str { sacrebleu.number.fixed(v, width) }
+
+priv fn rule(widths: Vec<u64>, begin: str, fill: str, between: str, end: str) -> str {
+    let parts = widths.map({ w => fill.repeat(w + 2) })
+    "$begin${sacrebleu.text.joined(parts, between)}$end"
+}
+
+priv fn row(cells: Vec<str>, latex: bool) -> str {
+    if !latex {
+        let parts = cells.map({ c => " $c " })
+        return "│${sacrebleu.text.joined(parts, "│")}│"
+    }
+    let parts: Vec<str> = []
+    for c in cells {
+        let out = " "
+        for i in 0..c.len() {
+            let b = c.byte(i)
+            match b {
+                '&' => out.push("\\&")
+                '%' => out.push("\\%")
+                '$' => out.push("\\$$")
+                '#' => out.push("\\#")
+                '_' => out.push("\\_")
+                '^' => out.push("\\^{}")
+                '{' => out.push("\\{")
+                '}' => out.push("\\}")
+                '~' => out.push("\\textasciitilde{}")
+                '\\' => out.push("\\textbackslash{}")
+                '<' => out.push("\\ensuremath{<}")
+                '>' => out.push("\\ensuremath{>}")
+                _ => {
+                    // A character of several bytes goes in whole.
+                    if (b & 0xC0) != 0x80 { out.push(c[i..i + sacrebleu.text.at(c, i).len]) }
+                }
+            }
+        }
+        out.push(" ")
+        parts.push(out)
+    }
+    "${sacrebleu.text.joined(parts, "&")}\\\\"
+}

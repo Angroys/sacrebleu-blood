@@ -1,0 +1,44 @@
+/// Unpacking test sets and choosing segments from them.
+namespace sacrebleu.dataset_tests
+
+const SGM: str = "<doc sysid=\"ref\" docid=\"bbc.1\" origlang=\"en\">\n<seg id=\"1\"> One  two </seg>\n</doc>\n<doc docid=\"b\" origlang=\"de\">\n<seg id=\"1\">a > b</seg> x\n</doc>\n"
+
+test "segments and what their documents say" {
+    let out = std.bytes.Bytes.new()
+    sacrebleu.dataset.segments(SGM, mut out)
+    assert out.into_str_lossy() == "One two\na > b x\n"
+    let origins = std.bytes.Bytes.new()
+    sacrebleu.dataset.document_field(SGM, "origlang", mut origins)
+    assert origins.into_str_lossy() == "en\nde\n"
+    assert sacrebleu.subset.doc_value("<doc docid=\"b\" origlang=\"de\">", "origlang") == "de"
+}
+
+test "names in archives cannot leave the folder" {
+    assert sacrebleu.dataset.is_inside("a/b.txt")
+    assert !sacrebleu.dataset.is_inside("a/../../b")
+    assert !sacrebleu.dataset.is_inside("/etc/x")
+}
+
+test "every known test set can be read" {
+    let sets = sacrebleu.dataset.all()
+    let pairs: u64 = 0
+    for s in sets { pairs += s.pairs.len() }
+    assert sets.len() > 40
+    assert pairs > 200
+    let .Some(s) = sacrebleu.dataset.find("wmt17") else { assert false; return }
+    assert s.pair("en-de").is_some()
+    assert s.pair("en-xx").is_none()
+}
+
+test "archives are unpacked" {
+    provide { std.sys.MemFs } {
+        let a = zip.Archive.new()
+        a.put("sets/one.txt", "hello\n", .Deflated)?
+        a.put("../two.txt", "no", .Stored)?
+        std.sys.Fs.create_dir("/raw")?
+        std.sys.Fs.write("/raw/x.zip", a.to_bytes())?
+        sacrebleu.dataset.unzip("/raw/x.zip", "/raw")?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("/raw/sets/one.txt")?.view_of()) == "hello\n"
+        assert !(std.sys.Fs.exists("/two.txt")?)
+    }
+}

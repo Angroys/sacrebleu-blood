@@ -1,0 +1,191 @@
+/// NumPy's default random numbers: PCG64 seeded through `SeedSequence`, bit for bit.
+namespace sacrebleu.random
+
+/// The seed, as `SeedSequence` takes it: a whole number in 32-bit digits, lowest first.
+pub struct Seed { pub words: Vec<u32> = [] }
+
+/// `np.random.default_rng(seed)`, with the numbers it draws.
+@derive(Copy)
+pub struct Rng {
+    priv state_hi: u64
+    priv state_lo: u64
+    priv inc_hi: u64
+    priv inc_lo: u64
+    /// The upper half of the last 64 bits, when it is still to be used.
+    priv kept: u32 = 0
+    priv has_kept: bool = false
+    /// Bits left over from drawing yes and no.
+    priv coins: u32 = 0
+    priv coins_left: u32 = 0
+}
+
+/// A whole number written in decimal. `None` when it is not one.
+pub fn Seed.parse(s: str) -> Option<Seed> {
+    let words: Vec<u32> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let carry = (c - '0').to_u64()
+        for k in 0..words.len() {
+            let t = words[k].to_u64() * 10 + carry
+            words.items.set(k, (t & 0xFFFF_FFFF).to_u32())
+            carry = t >> 32
+        }
+        if carry > 0 { words.push(carry.to_u32()) }
+    }
+    if words.len() == 0 { words.push(0) }
+    .Some(Seed { words })
+}
+
+pub fn Seed.is_zero(s: Seed) -> bool { s.words.len() == 1 && s.words[0] == 0 }
+
+/// A seed nobody can foresee.
+pub fn Seed.fresh() -> Seed needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    let words: Vec<u32> = []
+    for i in 0..4 { words.push(std.bytes.load_u32_le(bytes.view_of(), i * 4)) }
+    Seed { words }
+}
+
+const INIT_A: u32 = 0x43B0_D7E5
+
+const MULT_A: u32 = 0x931E_8875
+
+const INIT_B: u32 = 0x8B51_F9DD
+
+const MULT_B: u32 = 0x58F3_8DED
+
+const MIX_L: u32 = 0xCA01_F9DD
+
+const MIX_R: u32 = 0x4973_F715
+
+@overflow(wrap)
+priv fn hashed(value: u32, mut by: u32) -> u32 {
+    let v = value ^ by
+    by = by * MULT_A
+    v = v * by
+    v ^ (v >> 16)
+}
+
+@overflow(wrap)
+priv fn mixed(x: u32, y: u32) -> u32 {
+    let r = MIX_L * x - MIX_R * y
+    r ^ (r >> 16)
+}
+
+/// The high half of a product of two 64-bit numbers.
+@inline
+@overflow(wrap)
+priv fn high(a: u64, b: u64) -> u64 {
+    let al = a & 0xFFFF_FFFF
+    let ah = a >> 32
+    let bl = b & 0xFFFF_FFFF
+    let bh = b >> 32
+    let mid = ah * bl + ((al * bl) >> 32)
+    let low = al * bh + (mid & 0xFFFF_FFFF)
+    ah * bh + (mid >> 32) + (low >> 32)
+}
+
+const MULT_HI: u64 = 0x2360_ED05_1FC6_5DA4
+
+const MULT_LO: u64 = 0x4385_DF64_9FCC_F645
+
+@inline
+@overflow(wrap)
+priv fn Rng.step(mut r: Rng) {
+    let lo = r.state_lo * MULT_LO
+    let hi = high(r.state_lo, MULT_LO) + r.state_hi * MULT_LO + r.state_lo * MULT_HI
+    let sum = lo + r.inc_lo
+    r.state_hi = hi + r.inc_hi + (if sum < lo { 1 } else { 0 })
+    r.state_lo = sum
+}
+
+@overflow(wrap)
+pub fn Rng.new(seed: Seed) -> Rng {
+    // Mix the seed into a pool of four words.
+    let by = INIT_A
+    let pool: [u32; 4] = [0, 0, 0, 0]
+    let n = seed.words.len()
+    for i in 0..4 { pool[i] = hashed(if i < n { seed.words[i] } else { 0 }, mut by) }
+    for from in 0..4 {
+        for to in 0..4 {
+            if from != to { pool[to] = mixed(pool[to], hashed(pool[from], mut by)) }
+        }
+    }
+    for i in 4..std.num.max(n, 4) {
+        for to in 0..4 { pool[to] = mixed(pool[to], hashed(seed.words[i], mut by)) }
+    }
+    // Draw the state and the increment from it.
+    let words: [u64; 4] = [0, 0, 0, 0]
+    let with = INIT_B
+    for i in 0..8 {
+        let v = pool[i % 4] ^ with
+        with = with * MULT_B
+        v = v * with
+        v = v ^ (v >> 16)
+        words[i / 2] |= v.to_u64() << ((i % 2) * 32)
+    }
+    let r = Rng {
+        state_hi: 0
+        state_lo: 0
+        inc_hi: (words[2] << 1) | (words[3] >> 63)
+        inc_lo: (words[3] << 1) | 1
+    }
+    r.step()
+    let sum = r.state_lo + words[1]
+    r.state_hi = r.state_hi + words[0] + (if sum < words[1] { 1 } else { 0 })
+    r.state_lo = sum
+    r.step()
+    r
+}
+
+@inline
+@overflow(wrap)
+priv fn Rng.next64(mut r: Rng) -> u64 {
+    r.step()
+    let x = r.state_hi ^ r.state_lo
+    let by = r.state_hi >> 58
+    (x >> by) | (x << ((64 - by) & 63))
+}
+
+@inline
+priv fn Rng.next32(mut r: Rng) -> u32 {
+    if r.has_kept {
+        r.has_kept = false
+        return r.kept
+    }
+    let v = r.next64()
+    r.has_kept = true
+    r.kept = (v >> 32).to_u32()
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// A number below `n`, which fits 32 bits: one item of `choice(n, ...)`.
+@inline
+@overflow(wrap)
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let m = r.next32().to_u64() * n
+    let rest = m & 0xFFFF_FFFF
+    if rest < n {
+        let floor = (0x1_0000_0000 - n) % n
+        while rest < floor {
+            m = r.next32().to_u64() * n
+            rest = m & 0xFFFF_FFFF
+        }
+    }
+    m >> 32
+}
+
+/// One item of `integers(2, dtype=bool)`.
+@inline
+pub fn Rng.coin(mut r: Rng) -> bool {
+    if r.coins_left == 0 {
+        r.coins = r.next32()
+        r.coins_left = 31
+    } else {
+        r.coins = r.coins >> 1
+        r.coins_left -= 1
+    }
+    r.coins & 1 == 1
+}

@@ -1,0 +1,14 @@
+/// A port of sacreBLEU, which scores machine translations.
+Package {
+    name: "sacrebleu"
+    version: "0.1.0"
+    entry: "sacrebleu.main"
+    caps: [.Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi { symbols: ["exp", "log"] }
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+}

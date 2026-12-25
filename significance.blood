@@ -1,0 +1,214 @@
+/// Bootstrap resampling and paired tests, drawing the same samples and rounding the same way as NumPy.
+namespace sacrebleu.significance
+
+/// Many scores, held as NumPy would: with one Python float among them, all are 64-bit.
+pub struct Scores {
+    pub values: Vec<f64> = []
+    /// How many of them are 32-bit.
+    pub narrow: u64 = 0
+}
+
+pub struct Interval {
+    pub mean: f64
+    pub ci: f64
+    /// Whether these are 32-bit numbers, which Python's `json` refuses to write.
+    pub narrow: bool = false
+}
+
+/// What the paired tests say about one system and one metric.
+pub struct Result {
+    pub score: f64
+    pub p_value: Option<f64> = .None
+    pub interval: Option<Interval> = .None
+}
+
+/// Which paired test to run.
+@derive(Copy, Eq)
+pub enum Test { Shuffle, Bootstrap }
+
+/// The rows of a system as 32-bit floats, for resampling.
+priv fn narrow_rows(m: sacrebleu.metric.Metric, s: sacrebleu.metric.Stats) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(s.rows.len())
+    for i in 0..s.rows.len() {
+        let v = s.rows[i].to_f64()
+        out.push((if m.kind is .Ter && i % 2 == 1 { v / s.refs.to_f64() } else { v }).to_f32())
+    }
+    out
+}
+
+/// The scores of `samples` samples, each drawing as many segments as there are.
+pub fn resample(
+    m: sacrebleu.metric.Metric, s: sacrebleu.metric.Stats, samples: u64, rng: sacrebleu.random.Rng,
+) -> Scores needs { sacrebleu.number.Libm } fails { sacrebleu.metric.Crash } {
+    let out = Scores { values: Vec.with_capacity(samples) }
+    let width = s.width
+    let n = s.segments
+    let rows = narrow_rows(m, s)
+    let r = rng
+    let sum: Vec<f32> = Vec.filled(width, 0.0)
+    let wide: Vec<f64> = Vec.filled(width, 0.0)
+    for _ in 0..samples {
+        for k in 0..width { sum.items.set(k, 0.0) }
+        for _ in 0..n {
+            let row = r.below(n) * width
+            for k in 0..width { sum.items.set(k, sum[k] + rows[row + k]) }
+        }
+        for k in 0..width { wide.items.set(k, sum[k].to_f64()) }
+        let v = m.value(wide, .Narrow)?
+        if v.narrow { out.narrow += 1 }
+        out.values.push(v.v)
+    }
+    out
+}
+
+/// The sorted scores and half the distance between the bounds of the middle 95%.
+priv fn half_width(mut s: Scores) -> f64 {
+    s.values.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = s.values.len()
+    let low = n / 40
+    let gap = s.values[n - low - 1] - s.values[low]
+    if s.narrow > 0 { 0.5 * gap.to_f32().to_f64() } else { 0.5 * gap }
+}
+
+/// The interval printed for a single system.
+pub fn estimate(move s: Scores) -> Interval fails { sacrebleu.metric.Crash } {
+    let ci = half_width(mut s)
+    if s.narrow > 0 && s.narrow < s.values.len() {
+        fail sacrebleu.metric.Crash { why: "TypeError: don't know how to coerce float and float32" }
+    }
+    let mean = sacrebleu.number.exact_mean(s.values)
+    let narrow = s.narrow > 0
+    Interval { mean: if narrow { mean.to_f32().to_f64() } else { mean }, ci, narrow }
+}
+
+/// Round to the type of the array.
+@inline
+priv fn cut(narrow: bool, v: f64) -> f64 { if narrow { v.to_f32().to_f64() } else { v } }
+
+/// `np.add.reduce`, which adds in pairs of blocks.
+priv fn pairwise(x: Vec<f64>, from: u64, n: u64, narrow: bool) -> f64 {
+    if n < 8 {
+        let sum = 0.0
+        for i in from..from + n { sum = cut(narrow, sum + x[i]) }
+        return sum
+    }
+    if n <= 128 {
+        let r: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..8 { r[k] = x[from + k] }
+        let i: u64 = 8
+        while i < n - n % 8 {
+            for k in 0..8 { r[k] = cut(narrow, r[k] + x[from + i + k]) }
+            i += 8
+        }
+        let sum = cut(narrow, cut(narrow, cut(narrow, r[0] + r[1]) + cut(narrow, r[2] + r[3])) + cut(narrow, cut(narrow, r[4] + r[5]) + cut(narrow, r[6] + r[7])))
+        while i < n {
+            sum = cut(narrow, sum + x[from + i])
+            i += 1
+        }
+        return sum
+    }
+    let half = n / 2
+    half -= half % 8
+    cut(narrow, pairwise(x, from, half, narrow) + pairwise(x, from + half, n - half, narrow))
+}
+
+/// `np.mean`
+priv fn mean(x: Vec<f64>, narrow: bool) -> f64 {
+    let v = pairwise(x, 0, x.len(), narrow) / x.len().to_f64()
+    if narrow { v.to_f32().to_f64() } else { v }
+}
+
+/// The interval the paired tests report.
+pub fn array_estimate(move s: Scores) -> Interval {
+    // One 64-bit number makes the whole array 64-bit.
+    let narrow = s.narrow == s.values.len()
+    if !narrow { s.narrow = 0 }
+    let ci = half_width(mut s)
+    Interval { mean: mean(s.values, narrow), ci, narrow }
+}
+
+/// How likely a difference above `real` is.
+priv fn p_value(differences: Vec<f64>, real: f64) -> f64 {
+    let c: u64 = 0
+    for d in differences { if d > real { c += 1 } }
+    (c + 1).to_f64() / (differences.len() + 1).to_f64()
+}
+
+/// Resample a system and the baseline alike and see how far their difference strays.
+pub fn paired_bootstrap(
+    m: sacrebleu.metric.Metric, base: sacrebleu.metric.Stats, system: sacrebleu.metric.Stats, real: f64, samples: u64,
+    rng: sacrebleu.random.Rng,
+) -> (f64, Interval) needs { sacrebleu.number.Libm } fails { sacrebleu.metric.Crash } {
+    let a = resample(m, base, samples, rng)?
+    let b = resample(m, system, samples, rng)?
+    // Subtracting two arrays gives 32-bit numbers only when both hold them.
+    let narrow = a.narrow == samples && b.narrow == samples
+    let gaps: Vec<f64> = Vec.with_capacity(samples)
+    for i in 0..samples {
+        let d = (b.values[i] - a.values[i]).abs()
+        gaps.push(if narrow { d.to_f32().to_f64() } else { d })
+    }
+    let middle = mean(gaps, narrow)
+    for i in 0..samples {
+        let d = gaps[i] - middle
+        gaps.items.set(i, if narrow { d.to_f32().to_f64() } else { d })
+    }
+    (p_value(gaps, if narrow { real.to_f32().to_f64() } else { real }), array_estimate(b))
+}
+
+/// Swap random segments between a system and the baseline and see how far their difference strays.
+pub fn paired_shuffle(
+    m: sacrebleu.metric.Metric, base: sacrebleu.metric.Stats, system: sacrebleu.metric.Stats, real: f64, trials: u64,
+    rng: sacrebleu.random.Rng,
+) -> f64 needs { sacrebleu.number.Libm } fails { sacrebleu.metric.Crash } {
+    let width = base.width
+    let n = base.segments
+    let r = rng
+    let ter = m.kind is .Ter
+    let gaps: Vec<f64> = Vec.with_capacity(trials)
+    let mode: sacrebleu.metric.Mode = if ter { .Plain } else { .Whole }
+    let all: Vec<u64> = Vec.filled(width, 0)
+    for i in 0..base.rows.len() {
+        let k = i % width
+        all.items.set(k, all[k] + base.rows[i].to_u64() + system.rows[i].to_u64())
+    }
+    let mine: Vec<u64> = Vec.filled(width, 0)
+    let a: Vec<f64> = Vec.filled(width, 0.0)
+    let b: Vec<f64> = Vec.filled(width, 0.0)
+    let refs = base.refs.to_f64()
+    for _ in 0..trials {
+        for k in 0..width { mine.items.set(k, 0) }
+        // Average reference lengths can have fractions, so their sums depend on the order.
+        let base_a = 0.0
+        let base_b = 0.0
+        let sys_a = 0.0
+        let sys_b = 0.0
+        for i in 0..n {
+            let at = i * width
+            let coin = r.coin()
+            if coin { for k in 0..width { mine.items.set(k, mine[k] + base.rows[at + k].to_u64()) } }
+            else { for k in 0..width { mine.items.set(k, mine[k] + system.rows[at + k].to_u64()) } }
+            if ter {
+                let x = base.rows[at + 1].to_f64() / refs
+                let y = system.rows[at + 1].to_f64() / refs
+                if coin {
+                    base_a += x
+                    sys_b += y
+                } else {
+                    sys_a += y
+                    base_b += x
+                }
+            }
+        }
+        for k in 0..width {
+            a.items.set(k, mine[k].to_f64())
+            b.items.set(k, (all[k] - mine[k]).to_f64())
+        }
+        if ter {
+            a.items.set(1, base_a + sys_a)
+            b.items.set(1, base_b + sys_b)
+        }
+        gaps.push((m.value(a, mode)?.v - m.value(b, mode)?.v).abs())
+    }
+    p_value(gaps, real)
+}

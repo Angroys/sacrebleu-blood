@@ -1,0 +1,110 @@
+/// What `--list`, `--citation` and `--echo` print about the test sets.
+namespace sacrebleu.catalog
+
+pub fn list(home: sacrebleu.dataset.Store, from: sacrebleu.subset.Source, mut out: sacrebleu.output.Out)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    let pair: Option<str> = match from.pair { .Some(p) => if p == "" { .None } else { .Some(p.clone()) }, .None => .None }
+    let name = from.sets ?? ""
+    if name != "" {
+        let found = sacrebleu.dataset.find(name)
+        let pairs: Vec<str> = match pair {
+            .Some(p) => [p.clone()]
+            .None => match found { .Some(s) => s.pairs.map({ p => p.name.clone() }), .None => [] }
+        }
+        for p in pairs {
+            let .Some(set) = found else { fail sacrebleu.dataset.key_error(name) }
+            out.line("$p: ${sacrebleu.text.joined(set.fields(home, .Some(p.clone()))?, ", ")}")
+        }
+        return
+    }
+    let sets = sacrebleu.dataset.all()
+    let lines: Vec<str> = []
+    let both: Vec<str> = []
+    if pair is .Some(p) {
+        out.line("The available test sets for $p are:")
+        let parts = p.split("-")
+        if parts.len() < 2 { fail sacrebleu.input.crash("IndexError: list index out of range") }
+        both.push("${parts[0]}-${parts[1]}")
+        both.push("${parts[1]}-${parts[0]}")
+    } else { out.line("The available test sets are:") }
+    for s in sets {
+        let has = both.len() == 0
+        for p in s.pairs { if both.contains(p.name) { has = true } }
+        if has { lines.push("${s.name}\t${s.description.trim()}") }
+    }
+    lines.sort()
+    for l in lines {
+        let at = sacrebleu.text.position(l, "\t") ?? 0
+        out.line("${sacrebleu.text.padded(l[0..at].clone(), 30)}: ${l[at + 1..]}")
+    }
+}
+
+/// The original stops at the first test set, because it looks for a citation the wrong way.
+pub fn cite(from: sacrebleu.subset.Source, quiet: bool) needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let names = from.sets ?? ""
+    if names == "" {
+        sacrebleu.log.warning(quiet, "I need a test set (-t).")
+        fail sacrebleu.input.Quit { code: 1, text: "" }
+    }
+    let first = names.split(",")[0].clone()
+    let .Some(set) = sacrebleu.dataset.find(first) else { fail sacrebleu.dataset.key_error(first) }
+    fail sacrebleu.input.crash("TypeError: argument of type '${set.class_name}' is not a container or iterable")
+}
+
+/// Print fields of a test set, with tabs between them.
+pub fn echo(
+    home: sacrebleu.dataset.Store, name: str, pair: str, asked: Vec<str>, wanted: sacrebleu.subset.Wanted,
+    mut out: sacrebleu.output.Out,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    let .Some(set) = sacrebleu.dataset.find(name) else { fail sacrebleu.input.crash("Exception: No such test set $name") }
+    let fields = set.fields(home, .Some(pair.clone()))?
+    let files = set.files(home, .Some(pair.clone()))?
+    let first_ref: Option<str> = .None
+    for f in fields {
+        if f.starts_with("ref") && match first_ref { .Some(r) => f < r, .None => true } { first_ref = .Some(f.clone()) }
+    }
+    let chosen = asked.clone()
+    if chosen.contains("all") {
+        if chosen.len() != 1 {
+            sacrebleu.log.warning(home.quiet, "Cannot use --echo all with other fields")
+            fail sacrebleu.input.Quit { code: 1, text: "" }
+        }
+        chosen = fields.clone()
+    }
+    if chosen.contains("ref") && !fields.contains("ref") {
+        let .Some(r) = first_ref else { fail sacrebleu.input.crash("ValueError: min() iterable argument is empty") }
+        for i in 0..chosen.len() { if chosen[i] == "ref" { chosen.items.set(i, r.clone()) } }
+    }
+    let c = sacrebleu.corpus.Corpus.new()
+    let paths: Vec<str> = []
+    for f in chosen {
+        let at = fields.len()
+        for i in 0..fields.len() { if fields[i] == f && at == fields.len() { at = i } }
+        if at == fields.len() {
+            sacrebleu.log.warning(home.quiet, "No such field $f in test set $name for language pair $pair.")
+            sacrebleu.log.warning(home.quiet, "available fields for $name/$pair: ${sacrebleu.text.joined(fields, ", ")}")
+            if !fields.contains("ref") {
+                sacrebleu.log.warning(home.quiet, "'ref' also allowed for backwards compatibility (will return ${first_ref ?? ""})")
+            }
+            fail sacrebleu.input.Quit { code: 1, text: "" }
+        }
+        paths.push(files[at].clone())
+    }
+    let source = sacrebleu.subset.Source { sets: .Some(name.clone()), pair: .Some(pair.clone()) }
+    let keep = sacrebleu.subset.choose(home, source, wanted)?
+    let rows = std.u64.MAX
+    for p in paths {
+        let from = sacrebleu.input.read_file(p, sacrebleu.input.Codec.utf8(), mut c.text)?
+        let s = sacrebleu.corpus.Stream { lines: sacrebleu.input.lines(c.text, from, false) }
+        let kept = sacrebleu.subset.apply(s, keep)
+        rows = std.num.min(rows, kept.lines.len())
+        c.refs.push(kept)
+    }
+    for i in 0..rows {
+        for k in 0..c.refs.len() {
+            if k > 0 { out.bytes("\t") }
+            out.bytes(c.line(c.refs[k], i))
+        }
+        out.bytes("\n")
+    }
+}

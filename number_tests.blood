@@ -1,0 +1,45 @@
+namespace sacrebleu.number
+
+test "fixed and repr match Python" {
+    assert fixed(48.53, 1) == "48.5"
+    assert fixed(0.125, 2) == "0.12"
+    assert fixed(0.1, 25) == "0.1000000000000000055511151"
+    assert fixed(-2.5, 20) == "-2.50000000000000000000"
+    assert fixed(100.0, 0) == "100"
+    assert fixed(1e-300, 20) == "0.00000000000000000000"
+    assert repr(48.5) == "48.5"
+    assert repr(1e-7) == "1e-07"
+    assert repr(1.5e16) == "1.5e+16"
+    assert repr(1e15) == "1000000000000000.0"
+    assert repr(0.0001) == "0.0001"
+    assert repr(0.00001234) == "1.234e-05"
+    assert repr(100.0) == "100.0"
+    assert repr(0.0) == "0.0"
+}
+
+test "the mean is rounded once" {
+    let xs: Vec<f64> = [0.1, 0.2, 0.3]
+    assert exact_mean(xs) == 0.2
+    let ys: Vec<f64> = [1e-320, 3e-320, 0.0]
+    assert repr(exact_mean(ys)) == "1.3335e-320"
+    let zs: Vec<f64> = [100.0, 100.0, 99.99999999999999]
+    assert exact_mean(zs) == 100.0
+    let w: Vec<f64> = [33.3, 41.7, 12.123456789, 1e-12]
+    assert repr(exact_mean(w)) == "21.78086419725025"
+}
+
+test "numbers are read like Python reads them" {
+    assert parse_int(" 1_000 ") == .Some(1000)
+    assert parse_int("-5") == .Some(-5)
+    assert parse_int("1__0") == .None
+    assert parse_int("") == .None
+    assert parse_int("+") == .None
+    assert parse_int("1.0") == .None
+    assert parse_float("1e3") == .Some(1000.0)
+    assert parse_float(".5") == .Some(0.5)
+    assert parse_float("5.") == .Some(5.0)
+    assert parse_float("1_0.5") == .Some(10.5)
+    assert parse_float("e5") == .None
+    assert parse_float("1e") == .None
+    assert parse_float("0x1") == .None
+}

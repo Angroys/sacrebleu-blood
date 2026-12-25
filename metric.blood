@@ -1,0 +1,434 @@
+/// BLEU, chrF and TER: counting what matches in each segment, and the score for a sum of such counts.
+namespace sacrebleu.metric
+
+@derive(Copy, Eq)
+pub enum Kind { Bleu, Chrf, Ter }
+
+@derive(Copy, Eq)
+pub enum Smoothing { None, Floor, AddK, Exp }
+
+/// A metric and its settings.
+pub struct Metric {
+    pub kind: Kind
+    pub words: sacrebleu.tokenize.Options = sacrebleu.tokenize.Options { kind: .None }
+    /// The name of the tokenizer in the signature.
+    pub tokenizer: str = "13a"
+    pub smoothing: Smoothing = .Exp
+    pub smooth_value: Option<f64> = .None
+    pub effective: bool = false
+    pub force: bool = true
+    pub quiet: bool = false
+    pub lowercase: bool = false
+    pub char_order: i64 = 6
+    pub word_order: i64 = 0
+    pub beta: i64 = 2
+    pub whitespace: bool = false
+    pub eps: bool = false
+}
+
+/// How the original holds the counts it scores, which decides how it rounds.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Python numbers.
+    Plain
+    /// Arrays of 32-bit floats, for resampling.
+    Narrow
+    /// Arrays of whole numbers, for shuffling: a sum with a fraction is cut when it is stored.
+    Whole
+}
+
+/// Python would have stopped here with this error.
+pub struct Crash { pub why: str }
+
+pub struct Score {
+    pub name: str
+    pub score: f64
+    /// The mean and half the confidence interval; below zero when there are none.
+    pub mean: f64 = -1.0
+    pub ci: f64 = -1.0
+    pub verbose: str = ""
+}
+
+/// What each segment counts for, in one long row.
+pub struct Stats {
+    /// How many numbers belong to a segment.
+    pub width: u64
+    /// Reference lengths of TER are divided by this.
+    pub refs: u64
+    /// How many segments were counted.
+    pub segments: u64 = 0
+    pub rows: Vec<u32> = []
+    pub total: Vec<f64> = []
+}
+
+const BLEU_ORDER: u64 = 4
+
+/// A fraction the original adds to a precision that would be nothing.
+const TINY: f64 = 1e-16
+
+/// The most n-gram orders counted, or none when the option is below zero.
+priv fn orders(n: i64) -> u64 { if n > 0 { n.to_u64() } else { 0 } }
+
+pub fn Metric.width(m: Metric) -> u64 {
+    match m.kind {
+        .Bleu => 2 + 2 * BLEU_ORDER
+        .Chrf => 3 * (orders(m.char_order) + orders(m.word_order))
+        .Ter => 2
+    }
+}
+
+pub fn Metric.name(m: Metric) -> str {
+    match m.kind {
+        .Bleu => "BLEU"
+        .Chrf => "chrF${m.beta}${"+".repeat(orders(m.word_order))}"
+        .Ter => "TER"
+    }
+}
+
+/// The working storage of [[Metric.measure]].
+priv struct Desk {
+    hyp: sacrebleu.tokenize.Words = sacrebleu.tokenize.Words.new()
+    reference: sacrebleu.tokenize.Words = sacrebleu.tokenize.Words.new()
+    lexicon: sacrebleu.grams.Lexicon = sacrebleu.grams.Lexicon.new()
+    grams: sacrebleu.grams.Grams = sacrebleu.grams.Grams.new()
+    search: sacrebleu.ter.Search = sacrebleu.ter.Search.new()
+    hyp_ids: Vec<u32> = []
+    ref_ids: Vec<u32> = []
+    chars: Vec<u32> = []
+    lowered: std.bytes.Bytes = std.bytes.Bytes.new()
+    lowered_ref: std.bytes.Bytes = std.bytes.Bytes.new()
+    row: Vec<i64> = []
+    trial: Vec<i64> = []
+}
+
+/// Count what matches in the segments `from..to` of a system. Without `keep`, only the totals stay.
+pub fn Metric.measure(
+    m: Metric, c: sacrebleu.corpus.Corpus, system: u64, from: u64, to: u64, keep: bool,
+) -> Stats needs { sacrebleu.number.Libm, std.sys.Stdio } {
+    let width = m.width()
+    let out = Stats { width, refs: c.refs.len(), segments: to - from }
+    if keep { out.rows = Vec.with_capacity(width * (to - from)) }
+    out.total = Vec.filled(width, 0.0)
+    let desk = Desk {}
+    let dots: u64 = 0
+    for i in from..to {
+        let line = c.line(c.systems[system], i)
+        if !m.force && line.len() >= 2 && line[line.len() - 2] == ' ' && line[line.len() - 1] == '.' { dots += 1 }
+        desk.row.clear()
+        match m.kind {
+            .Bleu => m.bleu_row(c, i, line, mut desk)
+            .Chrf => m.chrf_row(c, i, line, mut desk)
+            .Ter => m.ter_row(c, i, line, mut desk)
+        }
+        for k in 0..width {
+            let v = desk.row[k]
+            if keep { out.rows.push(v.to_u32()) }
+            let x = if m.kind is .Ter && k == 1 { v.to_f64() / out.refs.to_f64() } else { v.to_f64() }
+            out.total.items.set(k, out.total[k] + x)
+        }
+    }
+    if dots >= 100 {
+        sacrebleu.log.warning(m.quiet, "That's 100 lines that end in a tokenized period ('.')")
+        sacrebleu.log.warning(m.quiet, "It looks like you forgot to detokenize your test data, which may hurt your score.")
+        sacrebleu.log.warning(m.quiet, "If you insist your data is detokenized, or don't care, you can suppress this message with the `force` parameter.")
+    }
+    out
+}
+
+/// The length of both sides, the matches of each order, then all n-grams of each order.
+priv fn Metric.bleu_row(m: Metric, c: sacrebleu.corpus.Corpus, i: u64, line: [u8], mut d: Desk) {
+    sacrebleu.tokenize.words(mut d.hyp, line, m.words)
+    d.lexicon.learn(d.hyp, mut d.hyp_ids)
+    let n = d.hyp_ids.len()
+    d.grams.reset(n * BLEU_ORDER + 2)
+    d.grams.count(d.hyp_ids, sacrebleu.grams.WORDS, BLEU_ORDER)
+    for _ in 0..2 + BLEU_ORDER { d.row.push(0) }
+    for k in 0..BLEU_ORDER { d.row.push(if n > k { (n - k).to_i64() } else { 0 }) }
+    let closest: u64 = 0
+    for r in 0..c.refs.len() {
+        sacrebleu.tokenize.words(mut d.reference, c.line(c.refs[r], i), m.words)
+        d.lexicon.look_up(d.hyp, d.reference, mut d.ref_ids)
+        if r > 0 { d.grams.next_reference() }
+        d.grams.match_reference(d.ref_ids, sacrebleu.grams.WORDS, BLEU_ORDER, mut d.row.items.slice_mut(2, 2 + BLEU_ORDER), false)
+        let len = d.ref_ids.len()
+        let near = std.num.max(n, len) - std.num.min(n, len)
+        let best = std.num.max(n, closest) - std.num.min(n, closest)
+        if r == 0 || near < best || (near == best && len < closest) { closest = len }
+    }
+    d.row.items.set(0, n.to_i64())
+    d.row.items.set(1, closest.to_i64())
+}
+
+/// Append the code points of `d`.
+priv fn push_points(mut out: Vec<u32>, d: [u8], whitespace: bool) {
+    let i: u64 = 0
+    while i < d.len() {
+        let p = sacrebleu.text.at(d, i)
+        if whitespace || !sacrebleu.text.is_space(p.cp) { out.push(p.cp) }
+        i += p.len
+    }
+}
+
+@inline
+priv fn is_mark(c: u8) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+/// The words of `d`, with a punctuation mark at the end of one, or else at its start, split off.
+priv fn marked_words(mut w: sacrebleu.tokenize.Words, d: [u8]) {
+    w.text.clear()
+    w.text.push_bytes(d)
+    let found: Vec<sacrebleu.text.Span> = []
+    sacrebleu.text.split_words(d, mut found)
+    w.spans.clear()
+    for s in found {
+        let single = s.from + sacrebleu.text.at(d, s.from).len == s.to
+        if !single && is_mark(d[s.to - 1]) {
+            w.spans.push(sacrebleu.text.Span { from: s.from, to: s.to - 1 })
+            w.spans.push(sacrebleu.text.Span { from: s.to - 1, to: s.to })
+        } else if !single && is_mark(d[s.from]) {
+            w.spans.push(sacrebleu.text.Span { from: s.from, to: s.from + 1 })
+            w.spans.push(sacrebleu.text.Span { from: s.from + 1, to: s.to })
+        } else { w.spans.push(s) }
+    }
+}
+
+/// For each order, characters first: n-grams of the system, of the reference, and the matches. Of several
+/// references the one with the best score counts.
+priv fn Metric.chrf_row(
+    m: Metric, c: sacrebleu.corpus.Corpus, i: u64, line: [u8], mut d: Desk,
+) needs { sacrebleu.number.Libm } {
+    let chars = orders(m.char_order)
+    let words = orders(m.word_order)
+    d.lowered.clear()
+    if m.lowercase { sacrebleu.text.push_lower(mut d.lowered, line) } else { d.lowered.push_bytes(line) }
+    d.chars.clear()
+    push_points(mut d.chars, d.lowered.view_of(), m.whitespace)
+    if words > 0 {
+        marked_words(mut d.hyp, d.lowered.view_of())
+        d.lexicon.learn(d.hyp, mut d.hyp_ids)
+    }
+    let n = d.chars.len()
+    let n_words = d.hyp_ids.len()
+    d.grams.reset(n * std.num.min(chars, n) + n_words * std.num.min(words, n_words) + 2)
+    d.grams.count(d.chars, sacrebleu.grams.CHARS, chars)
+    if words > 0 { d.grams.count(d.hyp_ids, sacrebleu.grams.WORDS, words) }
+    let best = -1.0
+    let matches: Vec<i64> = []
+    for r in 0..c.refs.len() {
+        d.lowered_ref.clear()
+        let other = c.line(c.refs[r], i)
+        if m.lowercase { sacrebleu.text.push_lower(mut d.lowered_ref, other) } else { d.lowered_ref.push_bytes(other) }
+        d.ref_ids.clear()
+        push_points(mut d.ref_ids, d.lowered_ref.view_of(), m.whitespace)
+        if r > 0 { d.grams.next_reference() }
+        matches.clear()
+        for _ in 0..chars + words { matches.push(0) }
+        d.grams.match_reference(d.ref_ids, sacrebleu.grams.CHARS, chars, mut matches.items.slice_mut(0, chars), true)
+        let len = d.ref_ids.len()
+        let len_words: u64 = 0
+        if words > 0 {
+            marked_words(mut d.reference, d.lowered_ref.view_of())
+            d.lexicon.look_up(d.hyp, d.reference, mut d.ref_ids)
+            len_words = d.ref_ids.len()
+            d.grams.match_reference(d.ref_ids, sacrebleu.grams.WORDS, words, mut matches.items.slice_mut(chars, chars + words), true)
+        }
+        d.trial.clear()
+        for k in 0..chars + words {
+            let (have, want) = if k < chars { (left(n, k), left(len, k)) } else { (left(n_words, k - chars), left(len_words, k - chars)) }
+            d.trial.push(if want > 0 { have } else { 0 })
+            d.trial.push(want)
+            d.trial.push(matches[k])
+        }
+        let f = -1.0
+        if c.refs.len() > 1 {
+            let row: Vec<f64> = []
+            for v in d.trial { row.push(v.to_f64()) }
+            f = m.f_score(row, .Plain).v
+        }
+        if r == 0 || f > best {
+            best = f
+            std.mem.swap(mut d.row, mut d.trial)
+        }
+    }
+}
+
+/// How many n-grams of `k + 1` items `n` items have.
+@inline
+priv fn left(n: u64, k: u64) -> i64 { if n > k { (n - k).to_i64() } else { 0 } }
+
+/// The fewest edits to any reference, and the length of all references together.
+priv fn Metric.ter_row(m: Metric, c: sacrebleu.corpus.Corpus, i: u64, line: [u8], mut d: Desk) {
+    sacrebleu.tokenize.words(mut d.hyp, line, m.words)
+    d.lexicon.learn(d.hyp, mut d.hyp_ids)
+    let best: u64 = 0
+    let len: u64 = 0
+    for r in 0..c.refs.len() {
+        sacrebleu.tokenize.words(mut d.reference, c.line(c.refs[r], i), m.words)
+        if m.words.normalized {
+            // The original tokenizes a reference twice, which can split a word once more.
+            d.lowered_ref.clear()
+            for s in d.reference.spans {
+                if d.lowered_ref.len() > 0 { d.lowered_ref.push_byte(' ') }
+                d.lowered_ref.push_bytes(d.reference.text.view_range(s.from, s.to))
+            }
+            sacrebleu.tokenize.words(mut d.reference, d.lowered_ref.view_of(), m.words)
+        }
+        d.lexicon.look_up(d.hyp, d.reference, mut d.ref_ids)
+        len += d.ref_ids.len()
+        let edits = d.search.edits(d.hyp_ids, d.ref_ids)
+        if r == 0 || edits < best { best = edits }
+    }
+    d.row.push(best.to_i64())
+    d.row.push(len.to_i64())
+}
+
+/// The F-score for counts of n-grams.
+pub fn Metric.f_score(m: Metric, s: Vec<f64>, mode: Mode) -> sacrebleu.number.Num {
+    let narrow = mode is .Narrow
+    let beta = m.beta.to_f64()
+    let factor = plain(beta * beta)
+    let factor_1 = plain(1.0 + beta * beta)
+    let order = m.char_order + m.word_order
+    let score = plain(0.0)
+    let precs = plain(0.0)
+    let recs = plain(0.0)
+    let effective: u64 = 0
+    for i in 0..orders(order) {
+        let hyp = stat(s[3 * i], narrow)
+        let reference = stat(s[3 * i + 1], narrow)
+        let hits = stat(s[3 * i + 2], narrow)
+        let prec = if hyp.v > 0.0 { div(hits, hyp) } else { plain(TINY) }
+        let rec = if reference.v > 0.0 { div(hits, reference) } else { plain(TINY) }
+        let denom = add(mul(factor, prec), rec)
+        score = add(score, if denom.v > 0.0 { div(mul(mul(factor_1, prec), rec), denom) } else { plain(TINY) })
+        if hyp.v > 0.0 && reference.v > 0.0 {
+            precs = add(precs, prec)
+            recs = add(recs, rec)
+            effective += 1
+        }
+    }
+    if m.eps { return div(mul(plain(100.0), score), plain(order.to_f64())) }
+    if effective == 0 { return plain(0.0) }
+    precs = div(precs, plain(effective.to_f64()))
+    recs = div(recs, plain(effective.to_f64()))
+    if add(precs, recs).v == 0.0 { return plain(0.0) }
+    let top = mul(mul(factor_1, precs), recs)
+    mul(plain(100.0), div(top, add(mul(factor, precs), recs)))
+}
+
+@inline
+priv fn plain(v: f64) -> sacrebleu.number.Num { sacrebleu.number.plain(v) }
+
+@inline
+priv fn stat(v: f64, narrow: bool) -> sacrebleu.number.Num { sacrebleu.number.stat(v, narrow) }
+
+@inline
+priv fn add(a: sacrebleu.number.Num, b: sacrebleu.number.Num) -> sacrebleu.number.Num { sacrebleu.number.add(a, b) }
+
+@inline
+priv fn mul(a: sacrebleu.number.Num, b: sacrebleu.number.Num) -> sacrebleu.number.Num { sacrebleu.number.mul(a, b) }
+
+@inline
+priv fn div(a: sacrebleu.number.Num, b: sacrebleu.number.Num) -> sacrebleu.number.Num { sacrebleu.number.div(a, b) }
+
+/// A BLEU score and what it is made of.
+priv struct Bleu {
+    score: f64
+    penalty: f64
+    precisions: [f64; 4]
+}
+
+priv fn Metric.bleu(m: Metric, s: Vec<f64>, mode: Mode) -> Bleu
+    needs { sacrebleu.number.Libm } fails { Crash } {
+    let narrow = mode is .Narrow
+    let sys_len = s[0]
+    let ref_len = s[1]
+    let penalty = 1.0
+    if sys_len < ref_len {
+        penalty = if sys_len > 0.0 { sacrebleu.number.Libm.exp(1.0 - ref_len / sys_len) } else { 0.0 }
+    }
+    let precisions: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if s[2] == 0.0 && s[3] == 0.0 && s[4] == 0.0 && s[5] == 0.0 { return Bleu { score: 0.0, penalty, precisions } }
+    let value = m.smooth_value ?? (if m.smoothing is .AddK { 1.0 } else { 0.1 })
+    let doubled: f64 = 1.0
+    let order = BLEU_ORDER
+    for n in 0..BLEU_ORDER {
+        let correct = stat(s[2 + n], narrow)
+        let total = stat(s[2 + BLEU_ORDER + n], narrow)
+        if m.smoothing is .AddK && n > 0 {
+            correct = add(correct, plain(value))
+            total = add(total, plain(value))
+            if mode is .Whole {
+                correct = plain(std.f64.trunc(correct.v))
+                total = plain(std.f64.trunc(total.v))
+            }
+        }
+        if total.v == 0.0 { break }
+        if m.effective { order = n + 1 }
+        if correct.v == 0.0 {
+            if m.smoothing is .Exp {
+                doubled *= 2.0
+                precisions[n] = div(plain(100.0), mul(plain(doubled), total)).v
+            } else if m.smoothing is .Floor {
+                precisions[n] = div(plain(100.0 * value), total).v
+            }
+        } else { precisions[n] = div(mul(plain(100.0), correct), total).v }
+    }
+    // Python's `sum` carries the part that rounding loses.
+    let sum = 0.0
+    let lost = 0.0
+    for n in 0..order {
+        let p = precisions[n]
+        if p < 0.0 { fail Crash { why: "ValueError: expected a positive input, got ${sacrebleu.number.repr(p)}" } }
+        let x = if p == 0.0 { -9999999999.0 } else { sacrebleu.number.Libm.log(p) }
+        let t = sum + x
+        if p != 0.0 { lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum } }
+        sum = t
+    }
+    if lost.is_finite() { sum += lost }
+    let score = penalty * sacrebleu.number.Libm.exp(sum / order.to_f64())
+    Bleu { score, penalty, precisions }
+}
+
+/// The score for a sum of counts, and whether it is a 32-bit number.
+pub fn Metric.value(m: Metric, s: Vec<f64>, mode: Mode) -> sacrebleu.number.Num
+    needs { sacrebleu.number.Libm } fails { Crash } {
+    match m.kind {
+        .Bleu => plain(m.bleu(s, mode)?.score)
+        .Chrf => {
+            m.check_order()?
+            m.f_score(s, mode)
+        }
+        .Ter => {
+            let edits = stat(s[0], mode is .Narrow)
+            let len = stat(s[1], mode is .Narrow)
+            let rate = if len.v > 0.0 { div(edits, len) } else { plain(if edits.v > 0.0 { 1.0 } else { 0.0 }) }
+            mul(plain(100.0), rate)
+        }
+    }
+}
+
+/// chrF without any order has nothing to divide by.
+priv fn Metric.check_order(m: Metric) fails { Crash } {
+    if m.eps && m.char_order + m.word_order == 0 { fail Crash { why: "ZeroDivisionError: division by zero" } }
+}
+
+/// The score of a system.
+pub fn Metric.score(m: Metric, s: Stats) -> Score needs { sacrebleu.number.Libm } fails { Crash } {
+    let name = m.name()
+    // Without any n-grams there is nothing to add up, which Python notices from the second segment on.
+    if s.width == 0 && s.segments > 1 && !m.eps { fail Crash { why: "IndexError: list index out of range" } }
+    if !(m.kind is .Bleu) { return Score { name, score: m.value(s.total, .Plain)?.v } }
+    let b = m.bleu(s.total, .Plain)?
+    let hyp = s.total[0]
+    let reference = s.total[1]
+    let parts = ""
+    for n in 0..BLEU_ORDER {
+        if n > 0 { parts.push("/") }
+        parts.push(sacrebleu.number.fixed(b.precisions[n], 1))
+    }
+    let ratio = if reference > 0.0 { hyp / reference } else { 0.0 }
+    let verbose = "$parts (BP = ${sacrebleu.number.fixed(b.penalty, 3)} ratio = ${sacrebleu.number.fixed(ratio, 3)} hyp_len = ${hyp.to_u64()} ref_len = ${reference.to_u64()})"
+    Score { name, score: b.score, verbose }
+}

@@ -1,0 +1,120 @@
+/// Building the metrics from the command line, and the signatures that say how a score was made.
+namespace sacrebleu.signature
+
+/// How the samples for an interval or a test were drawn.
+pub struct Sampling {
+    /// `bs` or `ar`.
+    pub kind: str = "bs"
+    pub samples: i64 = 0
+    pub seed: str = ""
+}
+
+/// `name:value` pairs with `|` between them; `short` picks the short names.
+pub fn of(m: sacrebleu.metric.Metric, refs: u64, sampling: Option<Sampling>, short: bool) -> str {
+    let out = "${if short { "#" } else { "nrefs" }}:$refs"
+    if sampling is .Some(s) { out.push("|${s.kind}:${s.samples}|${if short { "rs" } else { "seed" }}:${s.seed}") }
+    let add: Vec<(str, str, str)> = [("case", "c", if m.lowercase { "lc" } else { "mixed" })]
+    match m.kind {
+        .Bleu => {
+            add.push(("eff", "e", yes(m.effective)))
+            add.push(("tok", "tok", m.tokenizer.clone()))
+            let smooth = match m.smoothing {
+                .None => "none"
+                .Exp => "exp"
+                .Floor => "floor[${sacrebleu.number.fixed(m.smooth_value ?? 0.1, 2)}]"
+                .AddK => "add-k[${sacrebleu.number.fixed(m.smooth_value ?? 1.0, 2)}]"
+            }
+            add.push(("smooth", "s", smooth))
+        }
+        .Chrf => {
+            add.push(("eff", "e", yes(!m.eps)))
+            add.push(("nc", "nc", "${m.char_order}"))
+            add.push(("nw", "nw", "${m.word_order}"))
+            add.push(("space", "s", yes(m.whitespace)))
+        }
+        .Ter => {
+            add.push(("tok", "t", "tercom"))
+            add.push(("norm", "nr", yes(m.words.normalized)))
+            add.push(("punct", "pn", yes(!m.words.no_punct)))
+            add.push(("asian", "as", yes(m.words.asian)))
+        }
+    }
+    add.push(("version", "v", "2.6.0"))
+    for a in add { out.push("|${if short { a.1 } else { a.0 }}:${a.2}") }
+    out
+}
+
+priv fn yes(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// The metric called `name` on the command line. `effective` is for scoring single sentences.
+pub fn build(name: str, g: sacrebleu.args.Given, target: str, effective: bool) -> sacrebleu.metric.Metric
+    needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let quiet = g.has("quiet")
+    match name {
+        "bleu" => {
+            let lowercase = g.has("bleu_lowercase")
+            let tokenizer = pick_tokenizer(g.text("bleu_tokenize"), target, quiet)
+            let kind = sacrebleu.signature.tokenizer(tokenizer, quiet)?
+            sacrebleu.metric.Metric {
+                kind: .Bleu, words: sacrebleu.tokenize.Options { kind, lowercase }, tokenizer, lowercase, quiet, effective
+                force: g.has("bleu_force")
+                smoothing: match g.text("bleu_smooth_method") ?? "exp" { "none" => .None, "floor" => .Floor, "add-k" => .AddK, _ => .Exp }
+                smooth_value: match g.text("bleu_smooth_value") { .Some(v) => sacrebleu.number.parse_float(v), .None => .None }
+            }
+        }
+        "chrf" => {
+            let lowercase = g.has("chrf_lowercase")
+            sacrebleu.metric.Metric {
+                kind: .Chrf, words: sacrebleu.tokenize.Options { kind: .None, lowercase }, lowercase, quiet
+                char_order: g.int("chrf_char_order", 6), word_order: g.int("chrf_word_order", 0), beta: g.int("chrf_beta", 2)
+                whitespace: g.has("chrf_whitespace"), eps: g.has("chrf_eps_smoothing")
+            }
+        }
+        _ => {
+            let lowercase = !g.has("ter_case_sensitive")
+            let words = sacrebleu.tokenize.Options {
+                kind: .Ter, lowercase, normalized: g.has("ter_normalized"), no_punct: g.has("ter_no_punct")
+                asian: g.has("ter_asian_support")
+            }
+            sacrebleu.metric.Metric { kind: .Ter, words, lowercase, quiet }
+        }
+    }
+}
+
+/// The tokenizer asked for, or the one for the target language.
+priv fn pick_tokenizer(move asked: Option<str>, target: str, quiet: bool) -> str needs { std.sys.Stdio } {
+    let own = match target { "zh" => "zh", "ja" => "ja-mecab", "ko" => "ko-mecab", _ => "" }
+    let .Some(name) = asked else { return if own == "" { "13a" } else { own } }
+    if own != "" && name != own {
+        let language = match target { "zh" => "Chinese", "ja" => "Japanese", _ => "Korean" }
+        sacrebleu.log.warning(quiet, "Consider using the '$own' or 'spm' tokenizer for $language.")
+    }
+    name.clone()
+}
+
+/// MeCab and SentencePiece are not part of this port; it answers as the original does without them.
+priv fn tokenizer(name: str, quiet: bool) -> sacrebleu.tokenize.Kind needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    match name {
+        "none" => .None
+        "zh" => .Zh
+        "13a" => .Mteval13a
+        "intl" => .Intl
+        "char" => .Char
+        "ja-mecab" | "ko-mecab" => {
+            let language = if name == "ja-mecab" { "Japanese" } else { "Korean" }
+            fail sacrebleu.input.Quit {
+                code: 1
+                text: "RuntimeError: \n$language tokenization needs MeCab, which sacrebleu-blood does not have.\nUse another tokenizer (-tok) or the original sacreBLEU.\n"
+            }
+        }
+        _ => {
+            if name == "spm" {
+                sacrebleu.log.warning(quiet, "Tokenizer 'spm' has been changed to 'flores101', and may be removed in the future.")
+            }
+            fail sacrebleu.input.Quit {
+                code: 1
+                text: "ImportError: \n\nThe '$name' tokenizer needs SentencePiece, which sacrebleu-blood does not have.\nUse another tokenizer (-tok) or the original sacreBLEU.\n"
+            }
+        }
+    }
+}

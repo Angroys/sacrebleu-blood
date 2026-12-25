@@ -1,0 +1,35 @@
+/// The layout of scores and tables, compared with what `tabulate` and the original print.
+namespace sacrebleu.output_tests
+
+priv fn columns() -> Vec<sacrebleu.output.Column> {
+    [
+        sacrebleu.output.Column { title: "System", cells: ["a_b", "1"] }
+        sacrebleu.output.Column { title: "BLEU", cells: ["12.3\n(p = 0.1)", "4.5"] }
+    ]
+}
+
+test "a table with lines" {
+    assert sacrebleu.output.table(columns(), false, 1) == "╒══════════╤═══════════╕\n│   System │   BLEU    │\n╞══════════╪═══════════╡\n│      a_b │   12.3    │\n│          │ (p = 0.1) │\n├──────────┼───────────┤\n│        1 │    4.5    │\n╘══════════╧═══════════╛"
+}
+
+test "a score as JSON" {
+    let s = sacrebleu.metric.Score { name: "TER", score: 50.06 }
+    assert sacrebleu.output.formatted(s, 1, false, "nrefs:1|version:2.6.0", true) == "{\n \"name\": \"TER\",\n \"score\": 50.1,\n \"signature\": \"nrefs:1|version:2.6.0\",\n \"nrefs\": \"1\",\n \"version\": \"2.6.0\"\n}"
+}
+
+test "encodings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a", [0xE9, 0x20, 0x0A, 0x80])?
+        let out = std.bytes.Bytes.new()
+        let from = sacrebleu.input.read_file("/a", sacrebleu.input.Codec.named("cp1252")?, mut out)?
+        let lines = sacrebleu.input.lines(out, from, false)
+        assert lines.len() == 2
+        assert std.text.from_utf8_lossy(lines[0].of(out.view_of())) == "é"
+        assert std.text.from_utf8_lossy(lines[1].of(out.view_of())) == "€"
+        let why = ""
+        try { let _ = sacrebleu.input.read_file("/a", sacrebleu.input.Codec.utf8(), mut out)? } catch {
+            sacrebleu.input.Quit { text, .. } => { why = text }
+        }
+        assert why == "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9 in position 0: invalid continuation byte\n"
+    }
+}

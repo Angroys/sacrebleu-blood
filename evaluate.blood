@@ -1,0 +1,647 @@
+/// Reading the systems and the references, scoring them and printing the scores.
+namespace sacrebleu.evaluate
+
+priv fn stop(code: u8) -> sacrebleu.input.Quit { sacrebleu.input.Quit { code, text: "" } }
+
+/// The settings most steps need.
+priv struct Task {
+    given: sacrebleu.args.Given
+    home: sacrebleu.dataset.Store
+    from: sacrebleu.subset.Source
+    wanted: sacrebleu.subset.Wanted
+    quiet: bool
+    json: bool
+    latex: bool
+    short: bool
+    width: i64
+    bootstrap: bool
+    shuffle: bool
+}
+
+priv fn Task.paired(t: Task) -> bool { t.bootstrap || t.shuffle }
+
+/// How many digits follow the point; Python refuses fewer than none.
+priv fn Task.digits(t: Task) -> u64 fails { sacrebleu.input.Quit } {
+    if t.width < 0 { fail sacrebleu.input.crash("ValueError: Format specifier missing precision") }
+    t.width.to_u64()
+}
+
+pub fn evaluate(
+    g: sacrebleu.args.Given, home: sacrebleu.dataset.Store, from: sacrebleu.subset.Source, wanted: sacrebleu.subset.Wanted,
+    mut out: sacrebleu.output.Out,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks, sacrebleu.number.Libm }
+    fails { sacrebleu.input.Quit } {
+    let format = g.text("format") ?? "json"
+    if std.sys.Env.var("SACREBLEU_FORMAT") is .Some(f) {
+        let f = f.lower()
+        if f == "json" || f == "text" || f == "latex" { format = f }
+    }
+    let t = Task {
+        given: g.clone(), home: home.clone(), from: from.clone(), wanted: wanted.clone(), quiet: g.has("quiet")
+        json: format == "json", latex: format == "latex", short: g.has("short"), width: g.int("width", 1)
+        bootstrap: g.has("paired_bs"), shuffle: g.has("paired_ar")
+    }
+    let target = ""
+    if from.pair is .Some(p) {
+        if p != "" {
+            let parts = p.split("-")
+            if parts.len() < 2 { fail sacrebleu.input.crash("IndexError: list index out of range") }
+            target = parts[1].clone()
+        }
+    }
+    if from.sets.is_some() && g.text("bleu_tokenize") == .Some("none") {
+        sacrebleu.log.warning(t.quiet, "You are turning off BLEU's internal tokenizer presumably to supply your own tokenized files.")
+        sacrebleu.log.warning(t.quiet, "Published numbers will not be comparable to other papers.")
+    }
+    let c = sacrebleu.corpus.Corpus.new()
+    t.read_references(mut c)?
+    let names = t.read_systems(mut c)?
+    if t.paired() {
+        if names.len() == 0 { fail sacrebleu.input.crash("IndexError: list index out of range") }
+        names.items.set(0, if t.given.has("input") { "Baseline: ${names[0]}" } else { "Baseline" })
+        if !t.given.has("input") { for i in 1..names.len() { names.items.set(i, "System $i") } }
+    }
+    t.check_systems(names.len())?
+
+    let detail = g.has("detail") && !g.has("sentence_level")
+    // `--detail` chooses its own segments from the whole texts.
+    let whole = if detail { c.clone() } else { sacrebleu.corpus.Corpus.new() }
+    if !wanted.all() {
+        let keep = sacrebleu.subset.choose(home, from, wanted)?
+        c = selected(c, keep)
+    }
+    t.check_lengths(c)?
+
+    let kinds: Vec<str> = []
+    let asked: Vec<str> = if g.has("metrics") { g.list("metrics") } else { ["bleu"] }
+    let metrics: Vec<sacrebleu.metric.Metric> = []
+    for name in asked {
+        // Each one is built, even twice, because building one may print a warning.
+        let m = sacrebleu.signature.build(name, g, target, g.has("sentence_level"))?
+        if !kinds.contains(name) {
+            kinds.push(name.clone())
+            metrics.push(m)
+        }
+    }
+    if g.has("sentence_level") { return t.sentences(c, metrics[0], mut out)? }
+    if detail && t.json { t.json = false }
+    if names.len() == 1 {
+        t.single(c, sorted(metrics), mut out)?
+        if detail { t.details(whole, metrics, mut out)? }
+        return
+    }
+    sacrebleu.log.info(t.quiet, "Found ${names.len()} systems.")
+    if t.paired() { t.compare(c, names, metrics, mut out)? } else { t.several(c, names, sorted(metrics), mut out)? }
+}
+
+/// In the order of their names: BLEU, chrF, TER.
+priv fn sorted(all: Vec<sacrebleu.metric.Metric>) -> Vec<sacrebleu.metric.Metric> {
+    let out: Vec<sacrebleu.metric.Metric> = []
+    for kind in [sacrebleu.metric.Kind.Bleu, sacrebleu.metric.Kind.Chrf, sacrebleu.metric.Kind.Ter] {
+        for m in all { if m.kind == kind { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// The segments of a corpus that are kept.
+priv fn selected(move c: sacrebleu.corpus.Corpus, keep: Option<Vec<bool>>) -> sacrebleu.corpus.Corpus {
+    for i in 0..c.systems.len() { c.systems.items.set(i, sacrebleu.subset.apply(c.systems[i], keep)) }
+    for i in 0..c.refs.len() { c.refs.items.set(i, sacrebleu.subset.apply(c.refs[i], keep)) }
+    c
+}
+
+priv fn Task.read_references(t: Task, mut c: sacrebleu.corpus.Corpus)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { sacrebleu.input.Quit } {
+    // The references of each test set, or the files given.
+    let groups: Vec<Vec<str>> = []
+    match t.from.sets {
+        .None => groups.push(t.given.list("refs"))
+        .Some(names) => {
+            let pair = t.from.pair ?? ""
+            for name in names.split(",") {
+                let .Some(set) = sacrebleu.dataset.find(name) else { continue }
+                let files = set.reference_files(t.home, pair)?
+                if files.len() == 0 { sacrebleu.log.warning(t.quiet, "No references found for test set $name/$pair.") }
+                groups.push(files)
+            }
+        }
+    }
+    let wanted = t.given.int("num_refs", 1)
+    for _ in 0..std.num.max(groups[0].len(), if wanted > 0 { wanted.to_u64() } else { 0 }) {
+        c.refs.push(sacrebleu.corpus.Stream {})
+    }
+    for files in groups {
+        for k in 0..files.len() {
+            let codec = sacrebleu.input.Codec.named(t.given.text("encoding") ?? "utf-8")?
+            let from = sacrebleu.input.read_file(files[k], codec, mut c.text)?
+            let lines = sacrebleu.input.lines(c.text, from, false)
+            if wanted == 1 {
+                if lines.len() == 0 { continue }
+                if k >= c.refs.len() { fail sacrebleu.input.crash("IndexError: list index out of range") }
+                c.refs[k].lines.append_move(lines)
+                continue
+            }
+            for i in 0..lines.len() {
+                let parts = tabs(c.text.view_of(), lines[i], if wanted > 0 { wanted.to_u64() } else { std.u64.MAX })
+                if wanted < 0 || parts.len() != wanted.to_u64() {
+                    sacrebleu.log.warning(t.quiet, "FATAL: line ${i + 1}: expected $wanted fields, but found ${parts.len()}.")
+                    fail stop(17)
+                }
+                for r in 0..parts.len() { c.refs[r].lines.push(parts[r]) }
+            }
+        }
+    }
+}
+
+/// The parts of a line between tabs, at most `most`.
+priv fn tabs(d: [u8], line: sacrebleu.text.Span, most: u64) -> Vec<sacrebleu.text.Span> {
+    let out: Vec<sacrebleu.text.Span> = []
+    let from = line.from
+    loop {
+        let to = if out.len() + 1 >= most { line.to } else { std.bytes.find_byte(d, from, line.to, '\t') }
+        out.push(sacrebleu.text.Span { from, to })
+        if to >= line.to { break }
+        from = to + 1
+    }
+    out
+}
+
+/// Read the systems and return their names.
+priv fn Task.read_systems(t: Task, mut c: sacrebleu.corpus.Corpus) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let names: Vec<str> = []
+    let encoding = t.given.text("encoding") ?? "utf-8"
+    if !t.given.has("input") {
+        let from = sacrebleu.input.read_stdin(sacrebleu.input.Codec.named(encoding)?, mut c.text)?
+        let lines = sacrebleu.input.lines(c.text, from, true)
+        if lines.len() == 0 { lines.push(sacrebleu.text.Span { from, to: from }) }
+        for i in 0..lines.len() {
+            let parts = tabs(c.text.view_of(), lines[i], std.u64.MAX)
+            if i == 0 {
+                for k in 0..parts.len() {
+                    names.push("System ${k + 1}")
+                    c.systems.push(sacrebleu.corpus.Stream {})
+                }
+            }
+            if parts.len() != names.len() {
+                sacrebleu.log.warning(t.quiet, "FATAL: the number of tab-delimited fields in the input stream differ across lines.")
+                fail stop(17)
+            }
+            for k in 0..parts.len() {
+                let p = parts[k]
+                // The original leaves the spaces at the ends of the first row.
+                if i > 0 { p.to = sacrebleu.text.trimmed_end(c.text.view_of(), p.from, p.to) }
+                c.systems[k].lines.push(p)
+            }
+        }
+        return names
+    }
+    for name in t.given.list("input") {
+        if names.contains(name) {
+            let shown = sacrebleu.text.quoted(name)
+            if t.paired() && name == names[0] {
+                sacrebleu.log.info(t.quiet, "Ignoring $shown as it was also given as the baseline.")
+                continue
+            }
+            sacrebleu.log.warning(t.quiet, "$shown already used to name a system.")
+            sacrebleu.log.warning(t.quiet, "Make sure to have a different basename for each system.")
+            fail stop(1)
+        }
+        let from = sacrebleu.input.read_file(name, sacrebleu.input.Codec.named(encoding)?, mut c.text)?
+        c.systems.push(sacrebleu.corpus.Stream { lines: sacrebleu.input.lines(c.text, from, false) })
+        names.push(name.clone())
+    }
+    names
+}
+
+/// Refuse what cannot be done with this many systems.
+priv fn Task.check_systems(t: Task, n: u64) needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    if t.given.has("sentence_level") {
+        if n > 1 {
+            sacrebleu.log.warning(t.quiet, "Only one system can be evaluated in sentence-level mode.")
+            fail stop(1)
+        }
+        if t.given.has("confidence") || t.paired() {
+            sacrebleu.log.warning(t.quiet, "Statistical tests are unavailable in sentence-level mode.")
+            fail stop(1)
+        }
+    }
+    if t.paired() && n == 1 {
+        sacrebleu.log.warning(t.quiet, "Paired tests require multiple input systems given to --input (-i).")
+        fail stop(1)
+    }
+    if n > 1 && t.given.has("confidence") {
+        sacrebleu.log.warning(t.quiet, "Use paired tests (--paired) for multiple systems.")
+        fail stop(1)
+    }
+}
+
+/// Each system needs as many segments as each reference, and at least one.
+priv fn Task.check_lengths(t: Task, c: sacrebleu.corpus.Corpus) needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    for s in c.systems {
+        if s.lines.len() == 0 {
+            let message = "Test set ${match t.from.sets { .Some(n) => sacrebleu.text.quoted(n), .None => "None" }} contains no sentence"
+            if !t.wanted.all() {
+                message.push(" with")
+                if (t.wanted.origlang ?? "") != "" { message.push(" origlang=${t.wanted.origlang ?? ""}") }
+                // The original names the subset twice.
+                if (t.wanted.subset ?? "") != "" { message.push(" subset=${t.wanted.subset ?? ""}${t.wanted.subset ?? ""}") }
+            }
+            sacrebleu.log.warning(t.quiet, message)
+            fail stop(1)
+        }
+        for r in c.refs {
+            if r.lines.len() == s.lines.len() { continue }
+            sacrebleu.log.warning(t.quiet, "System and reference streams have different lengths.")
+            if (t.from.sets ?? "") != "" {
+                sacrebleu.log.warning(t.quiet, "This could be an issue with your system output or with sacreBLEU's reference database if -t is given.")
+                sacrebleu.log.warning(t.quiet, "For the latter, try cleaning out the cache by typing:\n")
+                sacrebleu.log.warning(t.quiet, "  rm -r ${t.home.dir}/${t.from.sets ?? ""}\n")
+                sacrebleu.log.warning(t.quiet, "The test sets will be re-downloaded the next time you run sacreBLEU.")
+            }
+            fail stop(1)
+        }
+    }
+}
+
+priv fn crashed(why: str) -> sacrebleu.input.Quit { sacrebleu.input.crash(why) }
+
+/// The score for the segments `from..to` of a system.
+priv fn score_of(m: sacrebleu.metric.Metric, c: sacrebleu.corpus.Corpus, system: u64, from: u64, to: u64) -> sacrebleu.metric.Score
+    needs { sacrebleu.number.Libm, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    m.score(m.measure(c, system, from, to, false)) catch { sacrebleu.metric.Crash { why } => fail crashed(why) }
+}
+
+priv fn Task.sentences(t: Task, c: sacrebleu.corpus.Corpus, m: sacrebleu.metric.Metric, mut out: sacrebleu.output.Out)
+    needs { sacrebleu.number.Libm, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    if c.systems.len() == 0 { fail sacrebleu.input.crash("IndexError: list index out of range") }
+    let signature = sacrebleu.signature.of(m, c.refs.len(), .None, t.short)
+    for i in 0..c.systems[0].lines.len() {
+        let s = score_of(m, c, 0, i, i + 1)?
+        out.line(sacrebleu.output.formatted(s, t.digits()?, t.given.has("score_only"), signature, false))
+    }
+}
+
+/// The seed for the samples, and how the signatures of a single system and of a paired test write it.
+priv struct Chosen {
+    seed: sacrebleu.random.Seed
+    raw: str
+    /// Without signs, spaces or zeros in front.
+    clean: str
+    random: bool
+    /// Below zero, which NumPy refuses once it needs the seed.
+    negative: bool = false
+}
+
+priv fn choose_seed() -> Chosen needs { std.sys.Env } fails { sacrebleu.input.Quit } {
+    let given = std.sys.Env.var("SACREBLEU_SEED") ?? "12345"
+    let raw = given.lower()
+    if raw == "none" { return Chosen { seed: sacrebleu.random.Seed {}, raw, clean: "none", random: true } }
+    let body = given.trim().clone()
+    let minus = body.starts_with("-")
+    if minus || body.starts_with("+") { body = body[1..].clone() }
+    let wrong = body == "" || body.starts_with("_") || body.ends_with("_") || body.contains("__")
+    let digits = body.replace("_", "")
+    let seed = sacrebleu.random.Seed.parse(digits)
+    if wrong || seed.is_none() {
+        fail sacrebleu.input.crash("ValueError: invalid literal for int() with base 10: ${sacrebleu.text.quoted(given)}")
+    }
+    while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..].clone() }
+    let negative = minus && digits != "0"
+    if negative { digits = "-$digits" }
+    Chosen { seed: seed ?? sacrebleu.random.Seed {}, raw, clean: digits, random: false, negative }
+}
+
+priv fn fresh() -> sacrebleu.random.Seed needs { std.sys.Random } fails { sacrebleu.input.Quit } {
+    sacrebleu.random.Seed.fresh() catch { _ => fail sacrebleu.input.crash("OSError: no random numbers") }
+}
+
+/// The seed for a new row of random numbers. `skip_zero` makes zero stand for a seed nobody can foresee.
+priv fn Chosen.next(c: Chosen, skip_zero: bool) -> sacrebleu.random.Seed needs { std.sys.Random } fails { sacrebleu.input.Quit } {
+    if c.negative { fail sacrebleu.input.crash("ValueError: expected non-negative integer") }
+    if c.random || (skip_zero && c.seed.is_zero()) { fresh()? } else { c.seed.clone() }
+}
+
+/// Score one system, with an interval if asked for.
+priv fn Task.single(t: Task, c: sacrebleu.corpus.Corpus, metrics: Vec<sacrebleu.metric.Metric>, mut out: sacrebleu.output.Out)
+    needs { sacrebleu.number.Libm, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let samples = if t.given.has("confidence") { t.given.int("confidence_n", 1000) } else { 1 }
+    let results: Vec<str> = []
+    for m in metrics {
+        let stats = m.measure(c, 0, 0, c.systems[0].lines.len(), samples > 1)
+        let score = m.score(stats) catch { sacrebleu.metric.Crash { why } => fail crashed(why) }
+        let sampling: Option<sacrebleu.signature.Sampling> = .None
+        if samples > 1 {
+            let chosen = choose_seed()?
+            let rng = sacrebleu.random.Rng.new(chosen.next(false)?)
+            let interval = sacrebleu.significance.estimate(
+                sacrebleu.significance.resample(m, stats, samples.to_u64(), rng)?
+            ) catch { sacrebleu.metric.Crash { why } => fail crashed(why) }
+            score.mean = interval.mean
+            score.ci = interval.ci
+            sampling = .Some(sacrebleu.signature.Sampling { samples, seed: chosen.raw })
+        }
+        let signature = sacrebleu.signature.of(m, c.refs.len(), sampling, t.short && !t.json)
+        results.push(sacrebleu.output.formatted(score, t.digits()?, t.given.has("score_only"), signature, t.json))
+    }
+    out.single(results, t.json)
+}
+
+/// A cell of the table of systems.
+priv enum Cell {
+    Text { s: str }
+    Tested { result: sacrebleu.significance.Result }
+}
+
+priv struct Row {
+    name: str
+    signature: str
+    cells: Vec<Cell> = []
+}
+
+/// Score several systems without a test.
+priv fn Task.several(
+    t: Task, c: sacrebleu.corpus.Corpus, names: Vec<str>, metrics: Vec<sacrebleu.metric.Metric>, mut out: sacrebleu.output.Out,
+) needs { sacrebleu.number.Libm, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let rows: Vec<Row> = []
+    if names.len() > 0 {
+        for m in metrics { rows.push(Row { name: m.name(), signature: sacrebleu.signature.of(m, c.refs.len(), .None, t.short) }) }
+    }
+    for i in 0..names.len() {
+        for k in 0..metrics.len() {
+            let score = score_of(metrics[k], c, i, 0, c.systems[i].lines.len())?
+            rows[k].cells.push(.Text { s: sacrebleu.output.formatted(score, t.digits()?, true, "", false) })
+        }
+    }
+    t.print_table(names, rows, mut out)?
+}
+
+/// What a paired test says about one system, for each metric.
+priv struct Verdict {
+    results: Vec<sacrebleu.significance.Result> = []
+    why: str = ""
+}
+
+/// Test each system against the first.
+priv fn Task.compare(
+    t: Task, c: sacrebleu.corpus.Corpus, names: Vec<str>, metrics: Vec<sacrebleu.metric.Metric>, mut out: sacrebleu.output.Out,
+) needs { sacrebleu.number.Libm, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sacrebleu.input.Quit } {
+    let chosen = choose_seed()?
+    let given = if t.bootstrap { t.given.int("paired_bs_n", 1000) } else { t.given.int("paired_ar_n", 10000) }
+    let samples = if given > 0 { given } else if t.bootstrap { 1000 } else { 10000 }
+    let jobs = t.given.int("paired_jobs", 1)
+    let others = names.len() - 1
+    if jobs == 0 { jobs = std.num.max(1, std.num.min((std.tasks.Tasks.width() / 2).to_i64(), others.to_i64())) }
+    let base: Vec<sacrebleu.metric.Stats> = []
+    let rows: Vec<Row> = []
+    let real: Vec<f64> = []
+    for m in metrics {
+        sacrebleu.log.info(t.quiet, "Pre-computing ${long_name(m)} statistics for ${sacrebleu.text.quoted(names[0])}")
+        let stats = m.measure(c, 0, 0, c.systems[0].lines.len(), true)
+        let score = m.score(stats) catch { sacrebleu.metric.Crash { why } => fail crashed(why) }
+        let result = sacrebleu.significance.Result { score: score.score }
+        if t.bootstrap {
+            let seed = chosen.next(false)?
+            let scores = sacrebleu.significance.resample(m, stats, samples.to_u64(), sacrebleu.random.Rng.new(seed)) catch {
+                sacrebleu.metric.Crash { why } => fail crashed(why)
+            }
+            result.interval = .Some(sacrebleu.significance.array_estimate(scores))
+        }
+        let sampling = sacrebleu.signature.Sampling { kind: if t.bootstrap { "bs" } else { "ar" }, samples, seed: chosen.clean.clone() }
+        rows.push(Row {
+            name: score.name.clone(), signature: sacrebleu.signature.of(m, c.refs.len(), .Some(sampling), t.short)
+            cells: [Cell.Tested { result }]
+        })
+        real.push(score.score)
+        base.push(stats)
+    }
+    if jobs != 1 {
+        sacrebleu.log.info(t.quiet, "Launching $jobs parallel workers.")
+        if jobs < 1 { fail sacrebleu.input.crash("ValueError: Number of processes must be at least 1") }
+    }
+    let todo: Vec<Job> = []
+    for i in 1..names.len() {
+        let seed = chosen.next(true)?
+        todo.push(Job { system: i, name: names[i].clone(), seed, samples: samples.to_u64(), quiet: t.quiet, bootstrap: t.bootstrap })
+    }
+    for j in todo {
+        let v = j.run(c, metrics, base, real)
+        if v.why != "" { fail crashed(v.why) }
+        for k in 0..metrics.len() { rows[k].cells.push(.Tested { result: v.results[k].clone() }) }
+    }
+    t.print_table(names, rows, mut out)?
+}
+
+/// One system to test.
+priv struct Job {
+    system: u64
+    name: str
+    seed: sacrebleu.random.Seed
+    samples: u64
+    quiet: bool
+    bootstrap: bool
+}
+
+priv fn Job.run(
+    j: Job, c: sacrebleu.corpus.Corpus, metrics: Vec<sacrebleu.metric.Metric>, base: Vec<sacrebleu.metric.Stats>, real: Vec<f64>,
+) -> Verdict needs { sacrebleu.number.Libm, std.sys.Stdio } {
+    let v = Verdict {}
+    for k in 0..metrics.len() {
+        let m = metrics[k].clone()
+        sacrebleu.log.info(j.quiet, "Computing ${m.name()} for ${sacrebleu.text.quoted(j.name)} and extracting sufficient statistics")
+        try {
+            let stats = m.measure(c, j.system, 0, c.systems[j.system].lines.len(), true)
+            let score = m.score(stats)?.score
+            let gap = (real[k] - score).abs()
+            let rng = sacrebleu.random.Rng.new(j.seed.clone())
+            if j.bootstrap {
+                sacrebleu.log.info(j.quiet, " > Performing paired bootstrap resampling test (# resamples: ${j.samples})")
+                let (p, interval) = sacrebleu.significance.paired_bootstrap(m, base[k], stats, gap, j.samples, rng)?
+                v.results.push(sacrebleu.significance.Result { score, p_value: .Some(p), interval: .Some(interval) })
+            } else {
+                sacrebleu.log.info(j.quiet, " > Performing approximate randomization test (# trials: ${j.samples})")
+                let p = sacrebleu.significance.paired_shuffle(m, base[k], stats, gap, j.samples, rng)?
+                v.results.push(sacrebleu.significance.Result { score, p_value: .Some(p) })
+            }
+        } catch {
+            sacrebleu.metric.Crash { why } => {
+                v.why = why
+                return v
+            }
+        }
+    }
+    v
+}
+
+priv fn long_name(m: sacrebleu.metric.Metric) -> str { match m.kind { .Bleu => "BLEU", .Chrf => "CHRF", .Ter => "TER" } }
+
+priv fn Task.print_table(t: Task, names: Vec<str>, rows: Vec<Row>, mut out: sacrebleu.output.Out)
+    needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    if t.json { return print_json(names, rows, mut out)? }
+    let columns: Vec<sacrebleu.output.Column> = [sacrebleu.output.Column { title: "System", cells: names.clone() }]
+    // Once one metric has intervals, the titles after it say so too.
+    let intervals = false
+    for r in rows {
+        let cells: Vec<str> = []
+        for x in r.cells {
+            match x {
+                .Text { s } => cells.push(s.clone())
+                .Tested { result } => {
+                    let s = sacrebleu.number.fixed(result.score, t.digits()?)
+                    if result.interval is .Some(i) {
+                        intervals = true
+                        s.push(" (${sacrebleu.number.fixed(i.mean, t.digits()?)} ± ${sacrebleu.number.fixed(i.ci, t.digits()?)})")
+                    }
+                    if result.p_value is .Some(p) {
+                        let shown = "(p = ${sacrebleu.number.fixed(p, 4)})"
+                        s.push(if t.latex { " " } else { "\n" })
+                        s.push(if p > 0.05 { out.paint(shown, .Red) } else { "$shown*" })
+                    }
+                    cells.push(s)
+                }
+            }
+        }
+        columns.push(sacrebleu.output.Column { title: if intervals { "${r.name} (μ ± 95% CI)" } else { r.name.clone() }, cells })
+    }
+    if names.len() == 0 { fail sacrebleu.input.crash("IndexError: list index out of range") }
+    let baseline = ""
+    let marked = false
+    for i in 0..columns.len() {
+        if columns[i].cells[0].starts_with("Baseline:") {
+            baseline = columns[i].cells[0].clone()
+            marked = true
+        }
+        if marked { columns[i].cells.items.set(0, out.paint(columns[i].cells[0], .Yellow)) }
+        columns[i].title = out.paint(columns[i].title, .Cyan)
+    }
+    out.line(sacrebleu.output.table(columns, t.latex, t.digits()?))
+    out.line("")
+    if t.paired() { t.explain(baseline, mut out) }
+    out.line("-----------------")
+    out.line("Metric signatures")
+    out.line("-----------------")
+    for r in rows { out.line(" - ${sacrebleu.text.padded(r.name, 10)} ${r.signature}") }
+}
+
+priv fn print_json(names: Vec<str>, rows: Vec<Row>, mut out: sacrebleu.output.Out) needs { std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    if names.len() == 0 { return out.line("[]") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    for i in 0..names.len() {
+        b.push_str(if i > 0 { ",\n    {\n        \"system\": " } else { "\n    {\n        \"system\": " })
+        sacrebleu.text.push_json(mut b, names[i], true)
+        for r in rows {
+            b.push_str(",\n        ")
+            sacrebleu.text.push_json(mut b, r.name, true)
+            b.push_str(": ")
+            match r.cells[i] {
+                .Text { s } => sacrebleu.text.push_json(mut b, s, true)
+                .Tested { result } => {
+                    if result.interval is .Some(v) {
+                        if v.narrow {
+                            // NumPy's 32-bit numbers stop Python's `json`, so the original prints nothing.
+                            fail sacrebleu.input.Quit {
+                                code: 1
+                                text: "TypeError: Object of type float32 is not JSON serializable\nwhen serializing dict item 'mean'\nwhen serializing dict item '${r.name}'\nwhen serializing list item $i\n"
+                            }
+                        }
+                    }
+                    let mean = match result.interval { .Some(v) => sacrebleu.number.repr(v.mean), .None => "null" }
+                    let ci = match result.interval { .Some(v) => sacrebleu.number.repr(v.ci), .None => "null" }
+                    let p = match result.p_value { .Some(v) => sacrebleu.number.repr(v), .None => "null" }
+                    b.push_str("{\n            \"score\": ${sacrebleu.number.repr(result.score)},\n            \"p_value\": $p,\n            \"mean\": $mean,\n            \"ci\": $ci\n        }")
+                }
+            }
+        }
+        b.push_str("\n    }")
+    }
+    b.push_str("\n]")
+    out.line(b.into_str_lossy())
+}
+
+/// How to read the result of a paired test.
+priv fn Task.explain(t: Task, baseline: str, mut out: sacrebleu.output.Out) needs { std.sys.Stdio } {
+    let n = if t.bootstrap { t.given.int("paired_bs_n", 1000) } else { t.given.int("paired_ar_n", 10000) }
+    let title = if t.bootstrap { "Paired bootstrap resampling test with $n resampling trials" }
+        else { "Paired approximate randomization test with $n trials" }
+    let line = "-".repeat(title.len())
+    let base = out.paint("baseline", .Yellow)
+    let null = out.paint("Null hypothesis", .Green)
+    let low = null.lower()
+    out.line("$line\n$title\n$line")
+    out.line(" - Each system is pairwise compared to ${out.paint(baseline, .Yellow)}.")
+    out.line(if t.bootstrap { "   Actual system score / bootstrap estimated true mean / 95% CI are provided for each metric." }
+        else { "   Actual system score is provided for each metric." })
+    out.line("")
+    out.line(" - $null: the system and the $base translations are essentially")
+    out.line("   generated by the same underlying process. For a given system and the $base,")
+    out.line("   the p-value is roughly the probability of the absolute score difference (delta)")
+    out.line("   or higher occurring due to chance, under the assumption that the $low is correct.")
+    out.line("")
+    out.line(" - Assuming a significance threshold of 0.05, the $low can be rejected")
+    out.line("   for p-values < 0.05 (marked with \"*\"). This means that the delta is unlikely to be attributed")
+    out.line("   to chance, hence the system is significantly \"different\" than the $base.")
+    out.line("   Otherwise, the p-values are ${out.paint("highlighted in red", .Red)}.")
+    out.line("")
+    out.line(" - NOTE: Significance does not tell whether a system is \"better\" than the $base but rather")
+    out.line("   emphasizes the \"difference\" of the systems in terms of the replicability of the delta.")
+    out.line("")
+}
+
+/// The scores for each original language and domain.
+priv fn Task.details(
+    t: Task, whole: sacrebleu.corpus.Corpus, metrics: Vec<sacrebleu.metric.Metric>, mut out: sacrebleu.output.Out,
+) needs { sacrebleu.number.Libm, std.sys.Fs, std.sys.Stdio } fails { sacrebleu.input.Quit } {
+    let languages: Vec<str> = []
+    let asked = t.wanted.origlang ?? ""
+    if asked != "" {
+        // The original walks through the letters of `--origlang` here.
+        let i: u64 = 0
+        while i < asked.len() {
+            let n = sacrebleu.text.at(asked, i).len
+            languages.push(asked[i..i + n].clone())
+            i += n
+        }
+    } else { languages = sacrebleu.subset.languages(t.home, t.from)? }
+    if languages.len() == 0 { return out.line("No subset information found. Consider using --origlang argument.") }
+    let keys: Vec<str> = []
+    let counts: Vec<u64> = []
+    let scores: Vec<Vec<sacrebleu.metric.Score>> = []
+    for language in languages {
+        let subsets: Vec<Option<str>> = [Option.None]
+        if t.wanted.subset is .Some(s) { subsets.push(.Some(s.clone())) }
+        else { for d in sacrebleu.subset.domains(t.home, t.from)? { subsets.push(.Some(d.clone())) } }
+        for s in subsets {
+            let w = sacrebleu.subset.Wanted { origlang: .Some(language.clone()), subset: s.clone() }
+            let part = selected(whole.clone(), sacrebleu.subset.choose(t.home, t.from, w)?)
+            let n = part.systems[0].lines.len()
+            if n == 0 { continue }
+            let where_from = match s {
+                .None => "domain=ALL"
+                .Some(d) => if d.starts_with("country:") { "country=${d[8..]}" } else { "domain=$d" }
+            }
+            let row: Vec<sacrebleu.metric.Score> = []
+            for m in metrics { row.push(score_of(m, part, 0, 0, n)?) }
+            let key = "origlang=$language $where_from"
+            // A letter that comes twice adds to the same line.
+            let at = keys.len()
+            for i in 0..keys.len() { if keys[i] == key { at = i } }
+            if at < keys.len() { scores[at].append_move(row) } else {
+                keys.push(key)
+                counts.push(n)
+                scores.push(row)
+            }
+        }
+    }
+    if keys.len() == 0 { fail sacrebleu.input.crash("ValueError: max() iterable argument is empty") }
+    let left: u64 = 0
+    for k in keys { left = std.num.max(left, sacrebleu.text.count(k) + 1) }
+    let name_width: u64 = 0
+    for s in scores[0] { name_width = std.num.max(name_width, s.name.len()) }
+    for i in 0..keys.len() {
+        let key = out.paint(sacrebleu.text.padded(keys[i], left), .Yellow)
+        for s in scores[i] {
+            out.line("$key: sentences=${sacrebleu.text.padded("${counts[i]}", 6)} ${sacrebleu.text.padded(s.name, name_width)} = ${sacrebleu.number.fixed(s.score, t.digits()?)}")
+        }
+    }
+}

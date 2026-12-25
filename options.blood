@@ -1,0 +1,61 @@
+/// The options of sacreBLEU 2.6.0 with their help, copied from its `sacrebleu.py` (Apache-2.0).
+///
+/// `=` starts a group. The other lines hold, between tabs: the names, the field, how many values follow, their
+/// type, the choices and the help. `|` in a help text marks a place inside a word where a line may break.
+namespace sacrebleu.options
+
+const DESCRIPTION: str = "sacreBLEU: Hassle-free computation of shareable BLEU scores.\nQuick usage: score your detokenized output against WMT'14 EN-DE:\n    cat output.detok.de | sacrebleu -t wmt14 -l en-de"
+
+const TABLE: str = r#"= positional arguments
+refs	refs	*	str		Optional list of references. If given, it should preceed the -i/--input argument.
+= options
+-h --help	help	0	str		show this help message and exit
+--citation --cite	citation	0	str		Dump the bibtex citation and quit.
+--list	list	0	str		Print a list of all available test sets.
+--test-set -t	test_set	1	str		The test set to use (see also --list) or a comma-|separated list of test sets to be concatenated.
+--language-pair -l	langpair	1	str		Source-|target language pair (2-char ISO639-1 codes).
+--origlang -ol	origlang	1	str		Use a subset of sentences with a given original language (2-char ISO639-1 codes), "non-" prefix means negation.
+--subset	subset	1	str		Use a subset of sentences whose document annotation matches a given regex (see SUBSETS in the source code).
+--download	download	1	str		Download a test set and quit.
+--echo	echo	+	str		Output the source (src), reference (ref), or other available field (docid, ref:A, ref:1 for example) to STDOUT and quit. You can get available fields with options `--list` and `-t`For example: `sacrebleu -t wmt21 --list`. If multiple fields are given, they are outputted with tsv format in the order they are given.You can also use `--echo all` to output all available fields.
+--input -i	input	*	str		Read input from file(s) instead of STDIN.
+--num-refs -nr	num_refs	1	int		Split the reference stream on tabs, and expect this many references. (Default: 1)
+--encoding -e	encoding	1	str		Open text files with specified encoding (Default: utf-8)
+--metrics -m	metrics	+	str	bleu,chrf,ter	Space-|delimited list of metrics to compute (Default: bleu)
+--sentence-level -sl	sentence_level	0	str		Compute metric for each sentence.
+--version -V	version	0	str		show program's version number and exit
+= BLEU related arguments
+--smooth-method -s	bleu_smooth_method	1	str	none,floor,add-k,exp	Smoothing method: exponential decay, floor (increment zero counts), add-k (increment num/denom by k for n>1), or none. (Default: exp)
+--smooth-value -sv	bleu_smooth_value	1	float		The smoothing value. Only valid for floor and add-k. (Defaults: floor: 0.1, add-k: 1)
+--tokenize -tok	bleu_tokenize	1	str	none,zh,13a,intl,char,ja-mecab,ko-mecab,spm,flores101,flores200,spBLEU-1K	Tokenization method to use for BLEU. If not provided, defaults to `zh` for Chinese, `ja-|mecab` for Japanese, `ko-|mecab` for Korean and `13a` (mteval) otherwise.
+--lowercase -lc	bleu_lowercase	0	str		If True, enables case-|insensitivity. (Default: False)
+--force	bleu_force	0	str		Insist that your tokenized input is actually detokenized.
+= chrF related arguments
+--chrf-char-order -cc	chrf_char_order	1	int		Character n-gram order. (Default: 6)
+--chrf-word-order -cw	chrf_word_order	1	int		Word n-gram order (Default: 0). If equals to 2, the metric is referred to as chrF++.
+--chrf-beta	chrf_beta	1	int		Determine the importance of recall w.r.t precision. (Default: 2)
+--chrf-whitespace	chrf_whitespace	0	str		Include whitespaces when extracting character n-grams. (Default: False)
+--chrf-lowercase	chrf_lowercase	0	str		Enable case-|insensitivity. (Default: False)
+--chrf-eps-smoothing	chrf_eps_smoothing	0	str		Enables epsilon smoothing similar to chrF++.py, NLTK and Moses; instead of effective order smoothing. (Default: False)
+= TER related arguments (The defaults replicate TERCOM's behavior)
+--ter-case-sensitive	ter_case_sensitive	0	str		Enables case sensitivity. (Default: False)
+--ter-asian-support	ter_asian_support	0	str		Enables special treatment of Asian characters. (Default: False)
+--ter-no-punct	ter_no_punct	0	str		Removes punctuation. (Default: False)
+--ter-normalized	ter_normalized	0	str		Applies basic normalization and tokenization. (Default: False)
+= Confidence interval (CI) estimation for single-system evaluation
+--confidence -ci	confidence	0	str		Report confidence interval using bootstrap resampling.
+--confidence-n -cin	confidence_n	1	int		Set the number of bootstrap resamples for CI estimation (Default: 1000).
+= Paired significance testing for multi-system evaluation
+--paired-ar -par	paired_ar	0	str		Perform paired test using approximate randomization (AR). This option is mutually exclusive with --paired-|bs (Default: False).
+--paired-bs -pbs	paired_bs	0	str		Perform paired test using bootstrap resampling. This option is mutually exclusive with --paired-|ar (Default: False).
+--paired-ar-n -parn	paired_ar_n	1	int		Number of trials for approximate randomization test (Default: 10000).
+--paired-bs-n -pbsn	paired_bs_n	1	int		Number of bootstrap resamples for paired bootstrap resampling test (Default: 1000).
+--paired-jobs -j	paired_jobs	1	int		If 0, launches as many workers as the number of systems. If > 0, sets the number of workers manually. This feature is currently not supported on Windows.
+= Reporting related arguments
+--quiet -q	quiet	0	str		Suppress verbose messages.
+--short -sh	short	0	str		Produce a shorter (less human readable) signature.
+--score-only -b	score_only	0	str		Print only the computed score.
+--width -w	width	1	int		Floating point width (Default: 1).
+--detail -d	detail	0	str		Print detailed information (split test sets based on origlang).
+--no-color -nc	no_color	0	str		Disable the occasional use of terminal colors.
+--format -f	format	1	str	json,text,latex	Set the output format. `latex` is only valid for multi-|system mode whereas `json` and `text` apply to single-|system mode only. This flag is overridden if the SACREBLEU_FORMAT environment variable is set to one of the valid choices (Default: json)."#
