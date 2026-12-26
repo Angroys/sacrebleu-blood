@@ -1,8 +1,8 @@
-# sacrebleu-blood
+# sacrebleu-blood: a sacreBLEU port in Blood for machine translation evaluation
 
-A port of [sacreBLEU](https://github.com/mjpost/sacrebleu) 2.6.0 to the [Blood](https://github.com/anomalyco/blood) language. It scores machine translations with BLEU, chrF and TER, and prints a signature that says how the score was made.
+sacrebleu-blood is an independent port of [sacreBLEU](https://github.com/mjpost/sacrebleu) 2.6.0 written in [Blood](https://github.com/anomalyco/blood) that scores machine translations with BLEU, chrF, and TER and prints a signature showing how the score was made. It is for command-line machine translation evaluation where faster scoring and lower memory use matter, using the same options, output, and exit codes as sacreBLEU. This is an independent port, not made or endorsed by the sacreBLEU project. Blood is pre-alpha, so check important numbers with the original.
 
-This is an independent port. It is not made or endorsed by the sacreBLEU project. Blood is pre-alpha, so check important numbers with the original.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -62,3 +62,17 @@ Apple silicon Mac, other work running at the same time, so times are approximate
 sacreBLEU is by Matt Post and its contributors, under the Apache License 2.0. This port translates its code and copies its help texts and its list of test sets, so it has the same licence: see `LICENSE`. `NOTICE` and `LICENSE-UNICODE` hold the notices of the other works it draws on.
 
 The paper to cite is Matt Post, "A Call for Clarity in Reporting BLEU Scores", WMT 2018.
+
+## Questions
+
+### Can sacrebleu-blood replace sacreBLEU?
+
+It can handle many command-line BLEU, chrF, and TER runs, but Blood is pre-alpha so important numbers should be checked against sacreBLEU. It also omits the Python API, East Asian encodings like `shift_jis` and `gb18030` for `-e`, and the `ja-mecab`, `ko-mecab`, `spm`, `flores101`, `flores200`, and `spBLEU-1K` tokenizers.
+
+### How fast is sacrebleu-blood compared to sacreBLEU?
+
+In approximate benchmarks measured by this project on an Apple silicon Mac (middle of three runs, against sacreBLEU 2.6.0 on Python 3.15), BLEU on 3,000 segments took 0.02 s and 4.7 MB versus 0.82 s and 74 MB, and TER took 0.05 s and 4.7 MB versus 3.10 s and 49 MB. On 100,000 segments (17 MB a file), BLEU took 0.79 s and 56 MB versus 27 s and 1,115 MB.
+
+### Which sacreBLEU features and environment variables work in sacrebleu-blood?
+
+It supports BLEU, chrF, and TER scoring, confidence intervals (`-ci`), paired bootstrap tests (`--paired-bs`), known test sets stored in `~/.sacrebleu` via `curl`, and the `SACREBLEU`, `SACREBLEU_SEED`, `SACREBLEU_FORMAT`, and `NO_COLOR` environment variables. Note that `--paired-jobs` is accepted but runs systems one after another.
